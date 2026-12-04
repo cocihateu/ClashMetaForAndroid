@@ -85,6 +85,46 @@ jobs:
         if: success()
         run: ./gradlew --no-daemon app:assembleAlphaRelease
 
+      - name: Upload Artifact (universal)
+        uses: actions/upload-artifact@v7
+        if: ${{ success() }}
+        with:
+          name: CMFA Pre-Release APK (universal)
+          path: |
+            app/build/outputs/apk/alpha/release/*-universal-*.apk
+
+      - name: Upload Artifact (arm64-v8a)
+        uses: actions/upload-artifact@v7
+        if: ${{ success() }}
+        with:
+          name: CMFA Pre-Release APK (arm64-v8a)
+          path: |
+            app/build/outputs/apk/alpha/release/*-arm64-v8a-*.apk
+
+      - name: Upload Artifact (armeabi-v7a)
+        uses: actions/upload-artifact@v7
+        if: ${{ success() }}
+        with:
+          name: CMFA Pre-Release APK (armeabi-v7a)
+          path: |
+            app/build/outputs/apk/alpha/release/*-armeabi-v7a-*.apk
+
+      - name: Upload Artifact (x86_64)
+        uses: actions/upload-artifact@v7
+        if: ${{ success() }}
+        with:
+          name: CMFA Pre-Release APK (x86_64)
+          path: |
+            app/build/outputs/apk/alpha/release/*-x86_64-*.apk
+
+      - name: Upload Artifact (x86)
+        uses: actions/upload-artifact@v7
+        if: ${{ success() }}
+        with:
+          name: CMFA Pre-Release APK (x86)
+          path: |
+            app/build/outputs/apk/alpha/release/*-x86-*.apk
+
       # Delete old Prerelease-alpha
       - uses: dev-drprasad/delete-tag-and-release@v1.1
         with:
