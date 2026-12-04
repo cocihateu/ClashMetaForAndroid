@@ -4,70 +4,35 @@ ClashMetaForAndroid (CMA) owns the canonical Go implementation under
 `core/src/foss/golang/clash`. FlClash carries the same fallback group and provider
 health-check integration under `core/Clash.Meta`.
 Maintain both ports together; preserve FlClash's upstream-specific `UsePosition`
-constructor argument and adapt each patch's hunk offsets to its pinned source.
+constructor argument and `HealthCheck` versioned single-flight fields while adapting
+hunk offsets to its pinned source.
 SimpleXray implements the equivalent policy through its existing
-Kotlin `FallbackRelayServer`, `GroupRuntimeController`, and `FallbackPolicy`.
+Kotlin `FallbackRelayServer`, `GroupRuntimeController`, `RelayConnections`, and `FallbackPolicy`.
 
 The [build instructions](../../README.md#build) apply both patches in full to the pinned core:
-first `enhance-fallback.patch` for the group policy and the provider's health-check
-completion callback, then `fallback-udp.patch` for destination-specific UDP routing.
+first `enhance-fallback.patch` for the group policy and provider health-check
+integration, then `fallback-udp.patch` for destination-specific UDP routing.
 CMA's debug, pre-release, and release workflows compile the group package with `go build ./adapter/outboundgroup/...`.
 
 ## Shared contract
 
-- Each TCP write has its own RTT-based 4–10 second window to complete. Completed
-  writes can extend the response deadline to at most two windows from the first
-  unanswered write. If that deadline expires while an upload is still making
-  progress, the missing reply is weak evidence: the next connection to that host
-  can use a backup while the current upload continues.
-- When a TCP stream receives a push after its idle window, the first write within one window
-  could be a reply to the push or a new request. Silence after that write gives
-  one weak signal for that destination, then the stream returns to idle. Each
-  later push after an idle window gets the same treatment, including repeated heartbeats.
-  A blocked write reaching its own deadline, a hard I/O failure, a genuine
-  unanswered request on a quiet stream, or independent confirmation that the
-  serving member failed still follows the usual retirement rules.
-- A TCP response stall, ordinary EOF with a request outstanding (even after an
-  earlier reply), a strong I/O error, or UDP silence can change the next route
-  **for the affected destination** for 60 seconds. Go tracks TCP evidence by
-  host and UDP evidence by host and port. A matching reply clears the member's
-  evidence for that destination; other destinations keep their order. If every
-  proxy is affected, the proxies retain their relative order.
-- The displayed order keeps built-ins such as `DIRECT` and `REJECT` in their ordinary
-  slots. Go reserves non-leading built-ins for after the real TCP candidates. It
-  staggers at most three concurrent dials and can reach later candidates within the
-  caller's deadline. UDP tries eligible members sequentially. When a real backup
-  wins over a pending dial, the next connection to the same host can prefer the backup.
-- Group-wide demotion requires three distinct strong-failure hosts in 60 seconds,
-  or failure of the configured health URL while a peer succeeds. UDP silence,
-  ordinary EOF with a pending request, canceled earlier dials and idle periods are weak
-  signals. Strong and weak checks coalesce with minimum gaps of 3 and 15 seconds.
-  Instance-owned cooldowns grow through 30, 60, 120, 240 and 300 seconds. In Go,
-  failures on several UDP ports of one host count as one host toward demotion.
-  The Go group still records individual destination faults for a member in cooldown
-  and keeps the original cooldown deadline.
-- Destinations sharing one local UDP endpoint use separate fallback upstream
-  associations. If A keeps receiving replies while B goes silent, A stays on
-  its healthy upstream and B can recover on another member independently.
-  A reply clears only the exchange for an unambiguously matched endpoint.
-  When Go rebuilds a QUIC association, continuation packets on the same UDP
-  tuple reuse the previously accepted hostname. The matcher runs again and
-  selects the same fallback group under unchanged routing policy. A new QUIC
-  Initial goes through normal hostname sniffing, even on the same tuple.
-- Idle alone triggers one weak health observation per continuous idle interval.
-  Once the idle window expires, cleanup can retire the session if its **serving
-  member** is confirmed failed or demoted and a two-second sample shows no
-  progress. The fallback policy preserves healthy idle sessions through recovery
-  and preference changes, including manual selection. CMA Android's explicit
-  `PatchSelector` action separately closes connections whose chain includes the
-  selected group. In Go, a later provider health check can retire an
-  already-idle TCP stream when its serving member fails the group's health URL
-  and an eligible peer for that host is healthy on the same URL. Group cleanup of
-  a stalled TCP upload requires a full quiet window, zero writes in flight, and
-  unchanged progress across the two-second sample.
-- An established TCP stream on a failed path needs the application to reconnect.
-  SimpleXray can replay a first flight of at most 256 KiB before the first reply.
-  TCP reports bytes rather than application messages: if a response starts and
-  then stops, silence alone looks like a healthy idle connection.
-- The group-wide indicator describes the default candidate. A destination-specific
-  route can already be using a backup while the indicator shows the primary.
+- **Zero routine probing while primary is healthy**:
+  - Idle connections never trigger health probes (`idleDue` / `FallbackWait.IDLE` probing removed).
+  - In mihomo (`adapter/outboundgroup/parser.go`), `fallback` groups disable routine periodic interval health checks (`interval = 0`) on their private `CompatibleProvider` and do not register periodic tasks onto external `use:` providers, while retaining `testUrl` and `expectedStatus` for manual UI speed tests.
+  - Total local outages (`DialContext` / `ListenPacketContext` failing across all members) never fire bulk `URLTest` storms across the group.
+- **Liveness guard (`5s`) & passive GFW-block detection (`30s` failure window)**:
+  - Each member tracks `lastDataSuccess` updated whenever real upstream response bytes arrive.
+  - While `now - lastDataSuccess < 5s`, the tunnel is provably alive: single-destination errors/timeouts route around the affected target without incrementing group failure counters or triggering probes.
+  - Normal dials try candidates sequentially (bounded by per-attempt `dialTimeout` clamped to `4–6s`, without 1.5s racing). Only actual dial failure or timeout fails over that connection and reports a strong failure when a backup succeeds.
+  - Outside the 5s liveness guard, within a 30s sliding window with no intervening data success, immediate passive demotion (0 `URLTest`s) triggers when either:
+    1. `>= 3` consecutive strong failures occur (TCP dial failure/timeout, blocked write timeout, TCP request stall, strong I/O error, or hard UDP transport failure); or
+    2. `>= 2` distinct destination hosts experience strong failure (including UDP/QUIC payload silence timeouts, deduplicated once per host per 30s so one dead UDP/STUN endpoint cannot demote the group alone).
+  - If a single active TCP stream stalls on response (`4–10s` RTT-based window) with no other failures yet, at most one rate-limited (30s minimum gap) comparative `URLTest` pair (`self` vs healthy `peer`) runs; demotion happens only if `self` fails while `peer` succeeds.
+- **Gentle cooldown & verified switchback (`COOLDOWN -> VERIFYING -> HEALTHY`)**:
+  - Demotion applies gentle backoff steps (`45s -> 60s -> 90s -> 120s`), resetting to step 0 only after `180s` of stable healthy recovery with real traffic. Stalled connections on the demoted proxy are closed after a 2-second unchanged-progress sample.
+  - Expiring cooldown transitions the member to `VERIFYING` without blind switchback; routing stays on the active backup until 2 recovery confirmations arrive within 30s (at least 4s apart).
+  - **Strategy A (Canary real traffic)**: When a higher-priority member is `VERIFYING` (and the group is not manually pinned), new TCP dials allocate at most one canary slot (`2.5s` stagger protection to race backup if dial hangs). Recovery confirmation counts only when real upstream response bytes arrive; errors, EOF before reply, or timeouts re-enter cooldown at the next backoff step. After 1 canary response, if no second new dial arrives within `6s` and backup traffic is still active, a single lightweight probe completes confirmation #2.
+  - **Strategy B (Long-connection fallback probe)**: Armed at `cooldownUntil + 30s` (with `0–30s` jitter on repeat cooldowns). When the device is idle (no backup connection active within `60s`), zero probes fire and the group stays quietly in `VERIFYING` until new traffic arrives or a backup stream wakes up. When long-lived backup streams are active with no recent canary dials, a single primary probe runs and confirms twice before promotion.
+  - **Stale `Alive=false` override**: Real-data / canary / recovery confirmation timestamps (`confirmedAliveAt`) override older failed health-check history so groups cannot deadlock on backup when routine interval checks are disabled.
+- **Force-close all active backup connections on switchback**:
+  - Promoting a recovered higher-priority proxy immediately closes all active TCP and UDP/QUIC sessions currently routed through the group on non-recovered (backup) members—marking each observer closed before socket teardown so forced closes never misattribute failure to backup—while preserving connections already serving on the recovered primary.
