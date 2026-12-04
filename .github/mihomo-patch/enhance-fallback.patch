@@ -1,11 +1,12 @@
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index 98aaf20..2342f2e 100644
+index 98aaf20..0264f07 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
-@@ -4,23 +4,2008 @@ import (
+@@ -4,23 +4,2815 @@ import (
  	"context"
  	"encoding/json"
  	"errors"
++	"fmt"
 +	"io"
 +	"math/rand"
 +	"net"
@@ -24,6 +25,8 @@ index 98aaf20..2342f2e 100644
  	P "github.com/metacubex/mihomo/constant/provider"
 +	"github.com/metacubex/mihomo/log"
 +	"github.com/metacubex/mihomo/tunnel/statistic"
++	"github.com/metacubex/sing/common"
++	"github.com/metacubex/sing/common/network"
 +	"golang.org/x/exp/slices"
  )
  
@@ -33,6 +36,8 @@ index 98aaf20..2342f2e 100644
 +	fallbackMaxDialTimeout             = 6 * time.Second
 +	fallbackMinStallThreshold          = 4 * time.Second
 +	fallbackMaxStallThreshold          = 10 * time.Second
++	fallbackCanaryFirstByteTimeout     = 3500 * time.Millisecond
++	fallbackCanaryReplayLimit          = 32 * 1024
 +	fallbackProbeTimeout               = 3 * time.Second
 +	fallbackLivenessGuard              = 5 * time.Second
 +	fallbackFailureWindow              = 30 * time.Second
@@ -89,11 +94,14 @@ index 98aaf20..2342f2e 100644
 +	probing           bool
 +	lastOnDemandProbe time.Time
 +
-+	// Strategy A: Canary real-traffic recovery
-+	canaryInFlight      bool
-+	canaryGen           uint64
-+	canaryDeadline      time.Time
-+	lastCanaryAttemptAt time.Time
++	// Recovery verification with real web traffic
++	canaryInFlight       bool
++	canaryGen            uint64
++	canaryDeadline       time.Time
++	lastCanaryAttemptAt  time.Time
++	canarySoftFailHost   string
++	canarySoftFailAt     time.Time
++	canarySoftFailDetail string
 +
 +	// Two-step recovery confirmation hysteresis
 +	recoveryConfirmations int
@@ -158,32 +166,35 @@ index 98aaf20..2342f2e 100644
 +}
 +
 +type fallbackObservation struct {
-+	group          *Fallback
-+	proxy          C.Proxy
-+	host           string
-+	createdAt      time.Time
-+	stallTimeout   time.Duration
-+	strongTimeout  bool
-+	isolatedUDP    bool
-+	closeTransport func() error
-+	mux            sync.Mutex
-+	timer          *time.Timer
-+	pending        map[string]*fallbackExchange
-+	addresses      map[string]string
-+	domainByPort   map[string]string
-+	numericTargets map[string]bool
-+	writes         map[*fallbackWrite]struct{}
-+	replyUntil     time.Time
-+	armedFor       time.Time
-+	lastProgress   time.Time
-+	lastSuccess    time.Time
-+	lastNotify     time.Time
-+	cleanupPending bool
-+	responded      bool
-+	closed         bool
-+	receiveEnded   bool
-+	canary         *canaryToken
-+	canaryDone     bool
++	group                  *Fallback
++	proxy                  C.Proxy
++	host                   string
++	createdAt              time.Time
++	stallTimeout           time.Duration
++	canaryFirstByteTimeout time.Duration
++	strongTimeout          bool
++	isolatedUDP            bool
++	closeTransport         func() error
++	mux                    sync.Mutex
++	timer                  *time.Timer
++	pending                map[string]*fallbackExchange
++	addresses              map[string]string
++	domainByPort           map[string]string
++	numericTargets         map[string]bool
++	writes                 map[*fallbackWrite]struct{}
++	replyUntil             time.Time
++	armedFor               time.Time
++	lastProgress           time.Time
++	lastSuccess            time.Time
++	lastNotify             time.Time
++	cleanupPending         bool
++	responded              bool
++	closed                 bool
++	receiveEnded           bool
++	canary                 *canaryToken
++	canaryDone             bool
++	onFirstReply           func()
++	onCanaryTimeout        func(stage, detail string, softSingleHost bool)
 +}
 +
 +func (o *fallbackObservation) takeCanaryLocked() *canaryToken {
@@ -192,6 +203,13 @@ index 98aaf20..2342f2e 100644
 +	}
 +	o.canaryDone = true
 +	return o.canary
++}
++
++func (o *fallbackObservation) writeTimeoutLocked() time.Duration {
++	if !o.responded && o.canary != nil && !o.canaryDone && o.canaryFirstByteTimeout > 0 {
++		return o.canaryFirstByteTimeout
++	}
++	return o.stallTimeout
 +}
 +
 +func (o *fallbackObservation) beginWrite(key string, payload bool) *fallbackWrite {
@@ -208,6 +226,7 @@ index 98aaf20..2342f2e 100644
 +		o.rememberTarget(key)
 +	}
 +	now := time.Now()
++	timeout := o.writeTimeoutLocked()
 +	w := &fallbackWrite{key: key, host: host, started: now}
 +	o.writes[w] = struct{}{}
 +	responding := o.strongTimeout && now.Before(o.replyUntil)
@@ -216,17 +235,17 @@ index 98aaf20..2342f2e 100644
 +	}
 +	if payload && !o.receiveEnded {
 +		if x := o.pending[key]; x == nil || (x.possibleReply && !responding) {
-+			x = &fallbackExchange{host: host, due: now.Add(o.stallTimeout), awaiting: true, possibleReply: responding}
++			x = &fallbackExchange{host: host, due: now.Add(timeout), awaiting: true, possibleReply: responding}
 +			if o.strongTimeout {
-+				x.limit = now.Add(2 * o.stallTimeout)
++				x.limit = now.Add(2 * timeout)
 +			}
 +			o.pending[key] = x
 +		} else if !o.strongTimeout && !x.awaiting {
-+			x.awaiting, x.due = true, now.Add(o.stallTimeout)
++			x.awaiting, x.due = true, now.Add(timeout)
 +		}
 +		w.exchange = o.pending[key]
 +	}
-+	o.armLocked(w.started.Add(o.stallTimeout))
++	o.armLocked(w.started.Add(timeout))
 +	o.mux.Unlock()
 +	return w
 +}
@@ -251,15 +270,21 @@ index 98aaf20..2342f2e 100644
 +	}
 +	o.timer = nil
 +	now := time.Now()
++	timeout := o.writeTimeoutLocked()
 +	for w := range o.writes {
-+		due := w.started.Add(o.stallTimeout)
++		due := w.started.Add(timeout)
 +		if !now.Before(due) {
 +			canaryFail := o.takeCanaryLocked()
++			onTimeout := o.onCanaryTimeout
 +			o.closed = true
 +			o.stopTimerLocked()
 +			o.mux.Unlock()
 +			if canaryFail != nil {
-+				o.group.finishCanaryFailure(canaryFail)
++				o.group.finishCanaryFailure(canaryFail, w.host, "发送请求超时", "发送请求超时", false)
++				if onTimeout != nil {
++					onTimeout("发送请求超时", "发送请求超时", false)
++					return
++				}
 +			} else {
 +				o.group.reportFailure(o.proxy, w.host, true, o.strongTimeout, o.strongTimeout, true)
 +			}
@@ -285,7 +310,7 @@ index 98aaf20..2342f2e 100644
 +			if !x.stalled {
 +				for w := range o.writes {
 +					if w.key == key && !w.answered {
-+						x.advance(w.started.Add(o.stallTimeout))
++						x.advance(w.started.Add(timeout))
 +						break
 +					}
 +				}
@@ -298,11 +323,15 @@ index 98aaf20..2342f2e 100644
 +				x.stalled, x.awaiting = true, false
 +				if !o.responded {
 +					if canaryFail := o.takeCanaryLocked(); canaryFail != nil {
-+						reports = append(reports, pendingReport{canary: canaryFail})
++						onTimeout := o.onCanaryTimeout
 +						o.closed = true
 +						o.stopTimerLocked()
 +						o.mux.Unlock()
-+						o.group.finishCanaryFailure(canaryFail)
++						o.group.finishCanaryFailure(canaryFail, x.host, "等待首包超时", "等待首包超时", true)
++						if onTimeout != nil {
++							onTimeout("等待首包超时", "等待首包超时", true)
++							return
++						}
 +						_ = o.closeTransport()
 +						return
 +					}
@@ -341,11 +370,7 @@ index 98aaf20..2342f2e 100644
 +	o.mux.Unlock()
 +
 +	for _, r := range reports {
-+		if r.canary != nil {
-+			o.group.finishCanaryFailure(r.canary)
-+		} else {
-+			o.group.reportFailure(o.proxy, r.host, r.strong, r.consecutive, r.routeAffect, r.triggerDemand)
-+		}
++		o.group.reportFailure(o.proxy, r.host, r.strong, r.consecutive, r.routeAffect, r.triggerDemand)
 +	}
 +}
 +
@@ -414,7 +439,7 @@ index 98aaf20..2342f2e 100644
 +			x.repeatedWrite = x.repeatedWrite || !x.lastWrite.IsZero()
 +			x.lastWrite = now
 +			if !x.stalled {
-+				x.advance(now.Add(o.stallTimeout))
++				x.advance(now.Add(o.writeTimeoutLocked()))
 +				o.armLocked(x.due)
 +			}
 +		}
@@ -425,7 +450,7 @@ index 98aaf20..2342f2e 100644
 +	o.mux.Unlock()
 +
 +	if canaryFail != nil {
-+		o.group.finishCanaryFailure(canaryFail)
++		o.group.finishCanaryFailure(canaryFail, failHost, "发送请求失败", summarizeErrorCN(err), false)
 +	} else if err != nil && !isIgnoredFallbackError(err) {
 +		o.group.reportFailure(o.proxy, failHost, strongFail, strongFail, strongFail, false)
 +	}
@@ -454,6 +479,7 @@ index 98aaf20..2342f2e 100644
 +	var canaryOk *canaryToken
 +	var recordSuccess bool
 +	var notifyActivity bool
++	var onFirst func()
 +	var host string
 +
 +	o.mux.Lock()
@@ -484,6 +510,8 @@ index 98aaf20..2342f2e 100644
 +	o.responded, o.lastProgress = true, now
 +	if firstResponse {
 +		canaryOk = o.takeCanaryLocked()
++		onFirst = o.onFirstReply
++		o.onFirstReply = nil
 +	}
 +	if x != nil || ((!o.isolatedUDP || host == o.host) && now.Sub(o.lastSuccess) >= o.stallTimeout) || firstResponse {
 +		recordSuccess = true
@@ -494,6 +522,9 @@ index 98aaf20..2342f2e 100644
 +	}
 +	o.mux.Unlock()
 +
++	if onFirst != nil {
++		onFirst()
++	}
 +	if canaryOk != nil {
 +		o.group.finishCanarySuccess(canaryOk, host)
 +	} else if recordSuccess {
@@ -516,7 +547,7 @@ index 98aaf20..2342f2e 100644
 +		o.mux.Unlock()
 +		return
 +	}
-+	eof := errors.Is(err, io.EOF)
++	eof := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 +	if eof {
 +		o.receiveEnded = true
 +	}
@@ -542,7 +573,8 @@ index 98aaf20..2342f2e 100644
 +	o.mux.Unlock()
 +
 +	if canaryFail != nil {
-+		o.group.finishCanaryFailure(canaryFail)
++		stage, detail, soft := classifyCanaryReadErrorCN(err)
++		o.group.finishCanaryFailure(canaryFail, o.host, stage, detail, soft)
 +	} else if canaryAbort != nil {
 +		o.group.releaseCanaryAbort(canaryAbort)
 +	} else if report {
@@ -917,6 +949,88 @@ index 98aaf20..2342f2e 100644
 +	return key
 +}
 +
++func formatDurationCN(d time.Duration) string {
++	if d <= 0 {
++		return "0秒"
++	}
++	if d < time.Second {
++		return fmt.Sprintf("%d毫秒", d.Milliseconds())
++	}
++	secs := int64((d + 500*time.Millisecond) / time.Second)
++	if secs < 60 {
++		return fmt.Sprintf("%d秒", secs)
++	}
++	mins := secs / 60
++	rem := secs % 60
++	if rem == 0 {
++		return fmt.Sprintf("%d分钟", mins)
++	}
++	return fmt.Sprintf("%d分%d秒", mins, rem)
++}
++
++func displayHostCN(host string) string {
++	if host == "" || host == "_unknown_" {
++		return "未知目标"
++	}
++	return host
++}
++
++func summarizeErrorCN(err error) string {
++	if err == nil {
++		return ""
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return "连接超时"
++	}
++	var netErr net.Error
++	if errors.As(err, &netErr) && netErr.Timeout() {
++		return "连接超时"
++	}
++	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
++		return "对端关闭连接"
++	}
++	raw := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(err.Error(), "\n", " "), "\r", " "))
++	lower := strings.ToLower(raw)
++	switch {
++	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "timeout"):
++		return "连接超时"
++	case strings.Contains(lower, "connection reset"):
++		return "连接被重置"
++	case strings.Contains(lower, "connection refused"):
++		return "连接被拒绝"
++	case strings.Contains(lower, "broken pipe"):
++		return "连接意外中断"
++	case strings.Contains(lower, "eof"):
++		return "对端关闭连接"
++	}
++	runes := []rune(raw)
++	if len(runes) > 100 {
++		return string(runes[:97]) + "..."
++	}
++	return raw
++}
++
++func classifyCanaryReadErrorCN(err error) (stage, detail string, softSingleHost bool) {
++	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
++		return "收到响应前连接断开", "收到响应前连接断开", true
++	}
++	var netErr net.Error
++	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
++		return "等待响应超时", "等待响应超时", true
++	}
++	return "等待响应失败", summarizeErrorCN(err), true
++}
++
++func isEligibleCanaryTarget(metadata *C.Metadata, host string) bool {
++	if metadata == nil || metadata.Host == "" || host == "" || host == "_unknown_" {
++		return false
++	}
++	if _, err := netip.ParseAddr(host); err == nil {
++		return false
++	}
++	return metadata.DstPort == 443 || metadata.DstPort == 80
++}
++
  type FallbackOption struct{}
  
 -type Fallback struct {
@@ -936,6 +1050,7 @@ index 98aaf20..2342f2e 100644
 +	proxyStates                map[string]*proxyFailState
 +	dialTimeout                time.Duration
 +	stallTimeout               time.Duration
++	canaryFirstByteTimeout     time.Duration
 +	probeTimeout               time.Duration
 +	livenessGuard              time.Duration
 +	failureWindow              time.Duration
@@ -1010,6 +1125,17 @@ index 98aaf20..2342f2e 100644
 +		return fallbackProbeTimeout
 +	}
 +	return t
++}
++
++func (f *Fallback) canaryFirstByteTimeoutForProxy(proxy C.Proxy) time.Duration {
++	limit := f.canaryFirstByteTimeout
++	if limit <= 0 {
++		limit = fallbackCanaryFirstByteTimeout
++	}
++	if stall := f.stallTimeoutForProxy(proxy); stall > 0 && stall < limit {
++		return stall
++	}
++	return limit
 +}
 +
 +func (f *Fallback) effectiveLivenessGuard() time.Duration {
@@ -1137,7 +1263,11 @@ index 98aaf20..2342f2e 100644
 +}
 +
 +func (f *Fallback) canarySafetyTTL(proxy C.Proxy) time.Duration {
-+	return f.stallTimeoutForProxy(proxy) + f.effectiveCanaryFailoverDelay() + 5*time.Second
++	wait := f.stallTimeoutForProxy(proxy)
++	if firstByte := f.canaryFirstByteTimeoutForProxy(proxy); firstByte > wait {
++		wait = firstByte
++	}
++	return wait + f.effectiveCanaryFailoverDelay() + 5*time.Second
 +}
 +
 +func (f *Fallback) proxyStateLocked(proxy C.Proxy) *proxyFailState {
@@ -1233,13 +1363,16 @@ index 98aaf20..2342f2e 100644
 +	st.canaryInFlight = false
 +	st.canaryGen++
 +	st.canaryDeadline = time.Time{}
++	st.canarySoftFailHost = ""
++	st.canarySoftFailAt = time.Time{}
++	st.canarySoftFailDetail = ""
 +	st.stopConfirmTimerLocked()
 +	st.stopRecoveryTimerLocked()
 +	if f.selected == proxy.Name() {
 +		f.selected = ""
 +	}
 +	f.scheduleStrategyBTimerLocked(st, proxy, st.cooldownUntil.Add(f.effectiveCanaryIdleFallbackDelay()+jitter))
-+	log.Warnln("Fallback[%s]: proxy %s demoted for %v (%s)", f.Name(), proxy.Name(), cooldown, reason)
++	log.Warnln("主备组[%s]：节点 %s 疑似中断，改用备用并暂停 %s（原因：%s）", f.Name(), proxy.Name(), formatDurationCN(cooldown), reason)
 +	return true
 +}
 +
@@ -1283,11 +1416,14 @@ index 98aaf20..2342f2e 100644
 +	st.canaryInFlight = false
 +	st.canaryGen++
 +	st.canaryDeadline = time.Time{}
++	st.canarySoftFailHost = ""
++	st.canarySoftFailAt = time.Time{}
++	st.canarySoftFailDetail = ""
 +	st.stopConfirmTimerLocked()
 +	st.stopRecoveryTimerLocked()
 +	jitter := f.effectiveStrategyBJitter()
 +	f.scheduleStrategyBTimerLocked(st, proxy, st.cooldownUntil.Add(f.effectiveCanaryIdleFallbackDelay()+jitter))
-+	log.Warnln("Fallback[%s]: proxy %s verification failed, cooldown %v (%s)", f.Name(), proxy.Name(), cooldown, reason)
++	log.Warnln("主备组[%s]：尝试恢复节点 %s 失败，继续等待 %s（%s）", f.Name(), proxy.Name(), formatDurationCN(cooldown), reason)
 +}
 +
 +func (f *Fallback) promoteRecoveredProxyLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) bool {
@@ -1306,6 +1442,9 @@ index 98aaf20..2342f2e 100644
 +	st.consecutiveFailures = nil
 +	st.failHosts = nil
 +	st.affectedTargets = nil
++	st.canarySoftFailHost = ""
++	st.canarySoftFailAt = time.Time{}
++	st.canarySoftFailDetail = ""
 +	st.confirmedAliveAt = now
 +	st.lastDataSuccess = now
 +	st.lastRecoveredAt = now
@@ -1313,7 +1452,7 @@ index 98aaf20..2342f2e 100644
 +	if !wasInactive {
 +		return false
 +	}
-+	log.Infoln("Fallback[%s]: proxy %s recovered (%s)", f.Name(), proxy.Name(), reason)
++	log.Infoln("主备组[%s]：节点 %s 已恢复正常，切回该节点（%s）", f.Name(), proxy.Name(), reason)
 +	return true
 +}
 +
@@ -1351,7 +1490,7 @@ index 98aaf20..2342f2e 100644
 +		}
 +	}
 +	if closedCount > 0 {
-+		log.Warnln("Fallback[%s]: closed %d stalled connections on demoted proxy %s", f.Name(), closedCount, proxy.Name())
++		log.Warnln("主备组[%s]：已断开异常节点 %s 上 %d 条卡住的连接", f.Name(), proxy.Name(), closedCount)
 +	}
 +}
 +
@@ -1392,11 +1531,11 @@ index 98aaf20..2342f2e 100644
 +
 +	closedCount := closeTracker(false)
 +	if closedCount > 0 {
-+		log.Infoln("Fallback[%s]: closed %d backup connections on recovery to %s", f.Name(), closedCount, recovered.Name())
++		log.Infoln("主备组[%s]：切回 %s，已主动断开备用节点上 %d 条旧连接", f.Name(), recovered.Name(), closedCount)
 +	}
 +	time.AfterFunc(150*time.Millisecond, func() {
 +		if extra := closeTracker(true); extra > 0 {
-+			log.Infoln("Fallback[%s]: closed %d in-flight backup connections on recovery to %s", f.Name(), extra, recovered.Name())
++			log.Infoln("主备组[%s]：切回 %s，已补充断开备用节点上 %d 条建立中的旧连接", f.Name(), recovered.Name(), extra)
 +		}
 +	})
 +}
@@ -1553,9 +1692,9 @@ index 98aaf20..2342f2e 100644
 +
 +	switch {
 +	case len(st.consecutiveFailures) >= fallbackConsecutiveThreshold:
-+		demoteReason = "consecutive failures within failure window"
++		demoteReason = "短时间内连续多次连接失败"
 +	case len(st.failHosts) >= fallbackDistinctHostThreshold:
-+		demoteReason = "multiple distinct destinations failed within failure window"
++		demoteReason = "短时间内访问多个网站均失败"
 +	case triggerOnDemand && !st.probing && (st.lastOnDemandProbe.IsZero() || now.Sub(st.lastOnDemandProbe) >= f.effectiveOnDemandProbeGap()):
 +		st.probing = true
 +		st.lastOnDemandProbe = now
@@ -1613,7 +1752,7 @@ index 98aaf20..2342f2e 100644
 +			return
 +		}
 +		if errSelf != nil && errPeer == nil {
-+			demoted := f.demoteProxyLocked(proxy, st, now, "comparative URLTest failed while peer ok: "+errSelf.Error(), 0)
++			demoted := f.demoteProxyLocked(proxy, st, now, "对比测速失败："+summarizeErrorCN(errSelf)+"，但备用节点正常", 0)
 +			f.stateMux.Unlock()
 +			if demoted {
 +				go f.closeStalledConnectionsForProxy(proxy, owner)
@@ -1657,7 +1796,10 @@ index 98aaf20..2342f2e 100644
 +	}
 +}
 +
-+func (f *Fallback) tryClaimCanary(host string) *canaryToken {
++func (f *Fallback) tryClaimCanary(metadata *C.Metadata, host string) *canaryToken {
++	if !isEligibleCanaryTarget(metadata, host) {
++		return nil
++	}
 +	now := time.Now()
 +	proxies := f.GetProxies(false)
 +	f.stateMux.Lock()
@@ -1685,6 +1827,9 @@ index 98aaf20..2342f2e 100644
 +		if st == nil || !f.isVerifyingLocked(p, st, now) {
 +			continue
 +		}
++		if f.affectedLocked(p, host, now) || (st.canarySoftFailHost != "" && st.canarySoftFailHost == host) {
++			continue
++		}
 +		if st.canaryInFlight && !st.canaryDeadline.IsZero() && now.Before(st.canaryDeadline) {
 +			continue
 +		}
@@ -1710,11 +1855,12 @@ index 98aaf20..2342f2e 100644
 +	if !ok || st != token.owner || st.canaryGen != token.gen {
 +		return
 +	}
++	st.canaryGen++
 +	st.canaryInFlight = false
 +	st.canaryDeadline = time.Time{}
 +}
 +
-+func (f *Fallback) finishCanaryFailure(token *canaryToken) {
++func (f *Fallback) finishCanaryFailure(token *canaryToken, host, stage, detail string, softSingleHost bool) {
 +	if token == nil {
 +		return
 +	}
@@ -1725,7 +1871,46 @@ index 98aaf20..2342f2e 100644
 +	if !ok || st != token.owner || st.canaryGen != token.gen {
 +		return
 +	}
-+	f.reenterCooldownLocked(token.proxy, st, now, "canary failed")
++	st.canaryGen++
++	st.canaryInFlight = false
++	st.canaryDeadline = time.Time{}
++	if host != "" && host != "_unknown_" {
++		if st.affectedTargets == nil {
++			st.affectedTargets = make(map[string]time.Time)
++		}
++		st.affectedTargets[host] = now
++	}
++	if softSingleHost && host != "" && host != "_unknown_" {
++		if st.canarySoftFailHost == "" || st.canarySoftFailHost == host {
++			st.canarySoftFailHost = host
++			st.canarySoftFailAt = now
++			st.canarySoftFailDetail = detail
++			msg := detail
++			if msg == "" {
++				msg = stage
++			}
++			log.Infoln("主备组[%s]：尝试用节点 %s 访问 %s 时%s，暂不延长等待，待换其他网站再试", f.Name(), token.proxy.Name(), displayHostCN(host), msg)
++			return
++		}
++		prevHost := st.canarySoftFailHost
++		st.canarySoftFailHost = ""
++		st.canarySoftFailAt = time.Time{}
++		st.canarySoftFailDetail = ""
++		msg := detail
++		if msg == "" {
++			msg = stage
++		}
++		f.reenterCooldownLocked(token.proxy, st, now, fmt.Sprintf("连续访问 %s、%s 均异常，本次：%s", prevHost, host, msg))
++		return
++	}
++	st.canarySoftFailHost = ""
++	st.canarySoftFailAt = time.Time{}
++	st.canarySoftFailDetail = ""
++	reason := fmt.Sprintf("访问 %s %s", displayHostCN(host), stage)
++	if detail != "" && detail != stage {
++		reason = fmt.Sprintf("%s：%s", reason, detail)
++	}
++	f.reenterCooldownLocked(token.proxy, st, now, reason)
 +}
 +
 +func (f *Fallback) finishCanarySuccess(token *canaryToken, host string) {
@@ -1740,10 +1925,14 @@ index 98aaf20..2342f2e 100644
 +		f.stateMux.Unlock()
 +		return
 +	}
++	st.canaryGen++
 +	st.canaryInFlight = false
 +	st.canaryDeadline = time.Time{}
 +	st.lastDataSuccess = now
 +	st.confirmedAliveAt = now
++	st.canarySoftFailHost = ""
++	st.canarySoftFailAt = time.Time{}
++	st.canarySoftFailDetail = ""
 +	if host != "" {
 +		delete(st.affectedTargets, host)
 +	}
@@ -1751,7 +1940,8 @@ index 98aaf20..2342f2e 100644
 +		f.stateMux.Unlock()
 +		return
 +	}
-+	promoted = f.recordRecoveryConfirmationLocked(token.proxy, st, now, "canary traffic")
++	firstReason := fmt.Sprintf("访问 %s 正常", displayHostCN(host))
++	promoted = f.recordRecoveryConfirmationLocked(token.proxy, st, now, firstReason, "连续两次正常访问网站")
 +	if !promoted && st.recoveryConfirmations == 1 {
 +		f.scheduleConfirmCompletionLocked(st, token.proxy, now.Add(f.effectiveCanaryConfirmFallbackDelay()))
 +	}
@@ -1762,7 +1952,7 @@ index 98aaf20..2342f2e 100644
 +	}
 +}
 +
-+func (f *Fallback) recordRecoveryConfirmationLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) bool {
++func (f *Fallback) recordRecoveryConfirmationLocked(proxy C.Proxy, st *proxyFailState, now time.Time, firstReason, finalReason string) bool {
 +	if st.recoveryConfirmations > 0 && !st.lastConfirmAt.IsZero() {
 +		if now.Sub(st.lastConfirmAt) > f.effectiveRecoveryConfirmWindow() {
 +			st.recoveryConfirmations = 0
@@ -1774,8 +1964,9 @@ index 98aaf20..2342f2e 100644
 +	st.lastConfirmAt = now
 +	st.confirmedAliveAt = now
 +	if st.recoveryConfirmations >= fallbackRecoveryConfirmThreshold {
-+		return f.promoteRecoveredProxyLocked(proxy, st, now, reason)
++		return f.promoteRecoveredProxyLocked(proxy, st, now, finalReason)
 +	}
++	log.Infoln("主备组[%s]：节点 %s 首次验证通过（%s），等待再次确认后切回", f.Name(), proxy.Name(), firstReason)
 +	return false
 +}
 +
@@ -1839,11 +2030,11 @@ index 98aaf20..2342f2e 100644
 +		return
 +	}
 +	if err != nil {
-+		f.reenterCooldownLocked(proxy, st, doneAt, "confirmation probe failed: "+err.Error())
++		f.reenterCooldownLocked(proxy, st, doneAt, "二次复核测速失败："+summarizeErrorCN(err))
 +		f.stateMux.Unlock()
 +		return
 +	}
-+	promoted := f.recordRecoveryConfirmationLocked(proxy, st, doneAt, "canary + confirmation probe")
++	promoted := f.recordRecoveryConfirmationLocked(proxy, st, doneAt, "二次复核测速正常", "正常访问网站并通过二次复核")
 +	f.stateMux.Unlock()
 +
 +	if promoted {
@@ -1961,11 +2152,11 @@ index 98aaf20..2342f2e 100644
 +		return
 +	}
 +	if err != nil {
-+		f.reenterCooldownLocked(proxy, st, doneAt, "strategy B probe failed: "+err.Error())
++		f.reenterCooldownLocked(proxy, st, doneAt, "后台复核测速失败："+summarizeErrorCN(err))
 +		f.stateMux.Unlock()
 +		return
 +	}
-+	promoted := f.recordRecoveryConfirmationLocked(proxy, st, doneAt, "strategy B probe")
++	promoted := f.recordRecoveryConfirmationLocked(proxy, st, doneAt, "后台测速正常", "连续两次后台测速正常")
 +	if !promoted {
 +		f.scheduleStrategyBTimerLocked(st, proxy, doneAt.Add(f.effectiveStrategyBConfirmGap()))
 +	}
@@ -1978,20 +2169,636 @@ index 98aaf20..2342f2e 100644
 +
 +func (f *Fallback) observe(proxy C.Proxy, host string, strong bool, canary *canaryToken, closeTransport func() error) *fallbackObservation {
 +	now := time.Now()
++	var canaryTimeout time.Duration
++	if canary != nil {
++		canaryTimeout = f.canaryFirstByteTimeoutForProxy(proxy)
++	}
 +	return &fallbackObservation{
-+		group:          f,
-+		proxy:          proxy,
-+		host:           host,
-+		createdAt:      now,
-+		lastProgress:   now,
-+		stallTimeout:   f.stallTimeoutForProxy(proxy),
-+		strongTimeout:  strong,
-+		closeTransport: closeTransport,
-+		pending:        make(map[string]*fallbackExchange),
-+		writes:         make(map[*fallbackWrite]struct{}),
-+		canary:         canary,
++		group:                  f,
++		proxy:                  proxy,
++		host:                   host,
++		createdAt:              now,
++		stallTimeout:           f.stallTimeoutForProxy(proxy),
++		canaryFirstByteTimeout: canaryTimeout,
++		strongTimeout:          strong,
++		closeTransport:         closeTransport,
++		pending:                make(map[string]*fallbackExchange),
++		writes:                 make(map[*fallbackWrite]struct{}),
++		canary:                 canary,
 +	}
 +}
++
++type fallbackCanaryConn struct {
++	group     *Fallback
++	metadata  *C.Metadata
++	host      string
++	canary    *canaryToken
++	rawCanary *fallbackObserverConn
++	canaryObs *fallbackObservation
++	backups   []C.Proxy
++
++	// Lock ordering: always acquire writeMu before mu; never wait on failoverCh or dial while holding writeMu.
++	writeMu sync.Mutex
++	mu      sync.Mutex
++
++	active             C.Conn
++	swapped            bool
++	responded          bool
++	closed             bool
++	replayOverflow     bool
++	handshakeAttempted bool
++	clientWriteClosed  bool
++	replayBuf          []byte
++	failoverInProgress bool
++	failoverCh         chan struct{}
++	failoverCancel     context.CancelFunc
++	timeoutTriggered   bool
++	failStage          string
++	failDetail         string
++	failSoft           bool
++	extraChains        []C.ProxyAdapter
++	hasReadDeadline    bool
++	readDeadline       time.Time
++	hasWriteDeadline   bool
++	writeDeadline      time.Time
++}
++
++func newFallbackCanaryConn(
++	group *Fallback,
++	metadata *C.Metadata,
++	host string,
++	canary *canaryToken,
++	rawCanary *fallbackObserverConn,
++	backups []C.Proxy,
++) *fallbackCanaryConn {
++	c := &fallbackCanaryConn{
++		group:     group,
++		metadata:  metadata,
++		host:      host,
++		canary:    canary,
++		rawCanary: rawCanary,
++		canaryObs: rawCanary.fallbackObservation,
++		backups:   backups,
++		active:    rawCanary,
++	}
++	rawCanary.fallbackObservation.mux.Lock()
++	rawCanary.fallbackObservation.onFirstReply = c.markResponded
++	rawCanary.fallbackObservation.onCanaryTimeout = c.onTimeout
++	rawCanary.fallbackObservation.mux.Unlock()
++	return c
++}
++
++func (c *fallbackCanaryConn) markResponded() {
++	c.mu.Lock()
++	if !c.swapped {
++		c.responded = true
++		c.replayBuf = nil
++	}
++	c.mu.Unlock()
++}
++
++func (c *fallbackCanaryConn) onTimeout(stage, detail string, softSingleHost bool) {
++	c.mu.Lock()
++	if c.closed || c.swapped || c.responded {
++		c.mu.Unlock()
++		return
++	}
++	c.timeoutTriggered = true
++	c.failStage = stage
++	c.failDetail = detail
++	c.failSoft = softSingleHost
++	raw := c.rawCanary
++	c.mu.Unlock()
++
++	if raw != nil {
++		_ = raw.SetWriteDeadline(time.Now())
++		_ = raw.Conn.Close()
++	}
++}
++
++func (c *fallbackCanaryConn) failoverOrWait(stage, detail string, softSingleHost bool) bool {
++	c.mu.Lock()
++	for c.failoverInProgress {
++		ch := c.failoverCh
++		c.mu.Unlock()
++		if ch != nil {
++			<-ch
++		}
++		c.mu.Lock()
++	}
++	if c.swapped {
++		c.mu.Unlock()
++		return true
++	}
++	if c.closed || c.responded || c.replayOverflow || len(c.backups) == 0 {
++		c.mu.Unlock()
++		return false
++	}
++	c.failoverInProgress = true
++	c.failoverCh = make(chan struct{})
++	backupCtx, cancel := context.WithCancel(context.Background())
++	c.failoverCancel = cancel
++	attemptMeta := c.metadata.Clone()
++	backups := slices.Clone(c.backups)
++	raw := c.rawCanary
++	c.mu.Unlock()
++
++	c.group.finishCanaryFailure(c.canary, c.host, stage, detail, softSingleHost)
++	if raw != nil {
++		_ = raw.SetWriteDeadline(time.Now())
++		_ = raw.Close()
++	}
++
++	backupConn, dialErr := c.group.dialSequential(backupCtx, attemptMeta, c.host, backups)
++	cancel()
++	if dialErr != nil || backupConn == nil {
++		c.mu.Lock()
++		c.replayOverflow = true
++		c.replayBuf = nil
++		c.failoverInProgress = false
++		c.failoverCancel = nil
++		ch := c.failoverCh
++		c.failoverCh = nil
++		if ch != nil {
++			close(ch)
++		}
++		c.mu.Unlock()
++		return false
++	}
++
++	c.writeMu.Lock()
++	c.mu.Lock()
++	if c.closed {
++		c.replayBuf = nil
++		c.failoverInProgress = false
++		c.failoverCancel = nil
++		ch := c.failoverCh
++		c.failoverCh = nil
++		if ch != nil {
++			close(ch)
++		}
++		c.mu.Unlock()
++		c.writeMu.Unlock()
++		_ = backupConn.Close()
++		return false
++	}
++	replayData := append([]byte(nil), c.replayBuf...)
++	sendEmptyHandshake := c.handshakeAttempted && len(replayData) == 0
++	writeClosed := c.clientWriteClosed
++	chains := append([]C.ProxyAdapter(nil), c.extraChains...)
++	hasRdl, rdl := c.hasReadDeadline, c.readDeadline
++	hasWdl, wdl := c.hasWriteDeadline, c.writeDeadline
++	c.mu.Unlock()
++
++	for _, adapter := range chains {
++		backupConn.AppendToChains(adapter)
++	}
++	if hasRdl {
++		_ = backupConn.SetReadDeadline(rdl)
++	}
++	if hasWdl {
++		_ = backupConn.SetWriteDeadline(wdl)
++	}
++
++	var replayErr error
++	if len(replayData) > 0 {
++		_, replayErr = backupConn.Write(replayData)
++	} else if sendEmptyHandshake && N.NeedHandshake(backupConn) {
++		_, replayErr = backupConn.Write(nil)
++	}
++	if replayErr == nil && writeClosed {
++		if wc, ok := common.Cast[network.WriteCloser](backupConn); ok {
++			replayErr = wc.CloseWrite()
++		}
++	}
++
++	c.mu.Lock()
++	if replayErr != nil || c.closed {
++		c.replayOverflow = true
++		c.replayBuf = nil
++		c.failoverInProgress = false
++		c.failoverCancel = nil
++		ch := c.failoverCh
++		c.failoverCh = nil
++		if ch != nil {
++			close(ch)
++		}
++		c.mu.Unlock()
++		c.writeMu.Unlock()
++		_ = backupConn.Close()
++		return false
++	}
++	c.active = backupConn
++	c.swapped = true
++	c.replayBuf = nil
++	c.failoverInProgress = false
++	c.failoverCancel = nil
++	ch := c.failoverCh
++	c.failoverCh = nil
++	if ch != nil {
++		close(ch)
++	}
++	c.mu.Unlock()
++	c.writeMu.Unlock()
++	return true
++}
++
++func (c *fallbackCanaryConn) Read(b []byte) (int, error) {
++	for {
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			return 0, net.ErrClosed
++		}
++		if c.failoverInProgress && c.failoverCh != nil {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			<-ch
++			continue
++		}
++		target := c.active
++		swapped := c.swapped
++		c.mu.Unlock()
++
++		n, err := target.Read(b)
++		if swapped {
++			return n, err
++		}
++		if n > 0 {
++			c.markResponded()
++			return n, err
++		}
++		if err == nil {
++			return 0, nil
++		}
++
++		c.mu.Lock()
++		canRetry := !c.closed && !c.responded && !c.replayOverflow &&
++			(c.timeoutTriggered || c.failoverInProgress || c.swapped || !isIgnoredFallbackError(err))
++		timedOut := c.timeoutTriggered
++		stage := c.failStage
++		detail := c.failDetail
++		soft := c.failSoft
++		c.mu.Unlock()
++		if !canRetry {
++			return n, err
++		}
++		if !timedOut {
++			stage, detail, soft = classifyCanaryReadErrorCN(err)
++		}
++		if c.failoverOrWait(stage, detail, soft) {
++			continue
++		}
++		return n, err
++	}
++}
++
++func (c *fallbackCanaryConn) ReadBuffer(buffer *buf.Buffer) error {
++	for {
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			return net.ErrClosed
++		}
++		if c.failoverInProgress && c.failoverCh != nil {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			<-ch
++			continue
++		}
++		target := c.active
++		swapped := c.swapped
++		c.mu.Unlock()
++
++		before := buffer.Len()
++		err := target.ReadBuffer(buffer)
++		if swapped {
++			return err
++		}
++		if buffer.Len() > before {
++			c.markResponded()
++			return err
++		}
++		if err == nil {
++			return nil
++		}
++
++		c.mu.Lock()
++		canRetry := !c.closed && !c.responded && !c.replayOverflow &&
++			(c.timeoutTriggered || c.failoverInProgress || c.swapped || !isIgnoredFallbackError(err))
++		timedOut := c.timeoutTriggered
++		stage := c.failStage
++		detail := c.failDetail
++		soft := c.failSoft
++		c.mu.Unlock()
++		if !canRetry {
++			return err
++		}
++		if !timedOut {
++			stage, detail, soft = classifyCanaryReadErrorCN(err)
++		}
++		if c.failoverOrWait(stage, detail, soft) {
++			continue
++		}
++		return err
++	}
++}
++
++func (c *fallbackCanaryConn) Write(b []byte) (int, error) {
++	for {
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			return 0, net.ErrClosed
++		}
++		if c.failoverInProgress && c.failoverCh != nil {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			<-ch
++			continue
++		}
++		c.mu.Unlock()
++
++		c.writeMu.Lock()
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			return 0, net.ErrClosed
++		}
++		if c.failoverInProgress {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			if ch != nil {
++				<-ch
++			}
++			continue
++		}
++		target := c.active
++		swapped := c.swapped
++		bufferedThisWrite := false
++		if !swapped {
++			if N.NeedHandshake(target) {
++				c.handshakeAttempted = true
++			}
++			if !c.responded && !c.replayOverflow && len(b) > 0 {
++				if len(c.replayBuf)+len(b) <= fallbackCanaryReplayLimit {
++					c.replayBuf = append(c.replayBuf, b...)
++					bufferedThisWrite = true
++				} else {
++					c.replayOverflow = true
++					c.replayBuf = nil
++				}
++			}
++		}
++		c.mu.Unlock()
++
++		n, err := target.Write(b)
++		c.writeMu.Unlock()
++
++		if swapped || err == nil {
++			return n, err
++		}
++
++		c.mu.Lock()
++		canRetry := (bufferedThisWrite || (len(b) == 0 && !c.replayOverflow)) &&
++			!c.closed && !c.responded && !c.replayOverflow &&
++			(c.timeoutTriggered || c.failoverInProgress || c.swapped || !isIgnoredFallbackError(err))
++		timedOut := c.timeoutTriggered
++		stage := c.failStage
++		detail := c.failDetail
++		soft := c.failSoft
++		c.mu.Unlock()
++		if !canRetry {
++			return n, err
++		}
++		if !timedOut {
++			stage = "发送请求失败"
++			detail = summarizeErrorCN(err)
++			soft = false
++		}
++		if c.failoverOrWait(stage, detail, soft) {
++			return len(b), nil
++		}
++		return n, err
++	}
++}
++
++func (c *fallbackCanaryConn) WriteBuffer(buffer *buf.Buffer) error {
++	for {
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			return net.ErrClosed
++		}
++		if c.failoverInProgress && c.failoverCh != nil {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			<-ch
++			continue
++		}
++		if c.swapped {
++			target := c.active
++			c.mu.Unlock()
++			return target.WriteBuffer(buffer)
++		}
++		useWritePath := !c.responded && !c.replayOverflow
++		c.mu.Unlock()
++
++		if useWritePath {
++			raw := append([]byte(nil), buffer.Bytes()...)
++			_, err := c.Write(raw)
++			if err == nil {
++				buffer.Release()
++			}
++			return err
++		}
++
++		c.writeMu.Lock()
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			return net.ErrClosed
++		}
++		if c.failoverInProgress {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			if ch != nil {
++				<-ch
++			}
++			continue
++		}
++		target := c.active
++		c.mu.Unlock()
++		err := target.WriteBuffer(buffer)
++		c.writeMu.Unlock()
++		return err
++	}
++}
++
++func (c *fallbackCanaryConn) CloseWrite() error {
++	for {
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			return net.ErrClosed
++		}
++		if c.failoverInProgress && c.failoverCh != nil {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			<-ch
++			continue
++		}
++		c.mu.Unlock()
++
++		c.writeMu.Lock()
++		c.mu.Lock()
++		if c.closed {
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			return net.ErrClosed
++		}
++		if c.failoverInProgress {
++			ch := c.failoverCh
++			c.mu.Unlock()
++			c.writeMu.Unlock()
++			if ch != nil {
++				<-ch
++			}
++			continue
++		}
++		c.clientWriteClosed = true
++		target := c.active
++		c.mu.Unlock()
++		var err error
++		if wc, ok := common.Cast[network.WriteCloser](target); ok {
++			err = wc.CloseWrite()
++		}
++		c.writeMu.Unlock()
++		return err
++	}
++}
++
++func (c *fallbackCanaryConn) Close() error {
++	c.mu.Lock()
++	alreadyClosed := c.closed
++	c.closed = true
++	cancel := c.failoverCancel
++	active := c.active
++	raw := c.rawCanary
++	swapped := c.swapped
++	timedOut := c.timeoutTriggered
++	stage := c.failStage
++	detail := c.failDetail
++	soft := c.failSoft
++	c.replayBuf = nil
++	c.mu.Unlock()
++
++	if alreadyClosed {
++		return nil
++	}
++	if cancel != nil {
++		cancel()
++	}
++	if !swapped {
++		if timedOut {
++			c.group.finishCanaryFailure(c.canary, c.host, stage, detail, soft)
++		} else {
++			c.group.releaseCanaryAbort(c.canary)
++		}
++	}
++	if raw != nil {
++		_ = raw.Close()
++	}
++	if active != nil && active != raw {
++		return active.Close()
++	}
++	return nil
++}
++
++func (c *fallbackCanaryConn) activeConn() C.Conn {
++	c.mu.Lock()
++	target := c.active
++	c.mu.Unlock()
++	return target
++}
++
++func (c *fallbackCanaryConn) LocalAddr() net.Addr  { return c.activeConn().LocalAddr() }
++func (c *fallbackCanaryConn) RemoteAddr() net.Addr { return c.activeConn().RemoteAddr() }
++func (c *fallbackCanaryConn) Chains() C.Chain      { return c.activeConn().Chains() }
++func (c *fallbackCanaryConn) ProviderChains() C.Chain {
++	return c.activeConn().ProviderChains()
++}
++func (c *fallbackCanaryConn) RemoteDestination() string {
++	return c.activeConn().RemoteDestination()
++}
++func (c *fallbackCanaryConn) NeedHandshake() bool { return N.NeedHandshake(c.activeConn()) }
++func (c *fallbackCanaryConn) ReaderReplaceable() bool {
++	return false
++}
++func (c *fallbackCanaryConn) WriterReplaceable() bool {
++	return false
++}
++func (c *fallbackCanaryConn) Upstream() any { return c.activeConn() }
++
++func (c *fallbackCanaryConn) AppendToChains(adapter C.ProxyAdapter) {
++	c.mu.Lock()
++	target := c.active
++	if !c.swapped {
++		c.extraChains = append(c.extraChains, adapter)
++	}
++	c.mu.Unlock()
++	target.AppendToChains(adapter)
++}
++
++func (c *fallbackCanaryConn) SetDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.readDeadline = t
++	c.hasReadDeadline = true
++	c.writeDeadline = t
++	c.hasWriteDeadline = true
++	target := c.active
++	c.mu.Unlock()
++	return target.SetDeadline(t)
++}
++
++func (c *fallbackCanaryConn) SetReadDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.readDeadline = t
++	c.hasReadDeadline = true
++	target := c.active
++	c.mu.Unlock()
++	return target.SetReadDeadline(t)
++}
++
++func (c *fallbackCanaryConn) SetWriteDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.writeDeadline = t
++	c.hasWriteDeadline = true
++	target := c.active
++	c.mu.Unlock()
++	return target.SetWriteDeadline(t)
++}
++
++func (c *fallbackCanaryConn) fallbackState() *fallbackObservation {
++	c.mu.Lock()
++	swapped := c.swapped
++	active := c.active
++	obs := c.canaryObs
++	c.mu.Unlock()
++	if !swapped {
++		return obs
++	}
++	if stated, ok := active.(interface{ fallbackState() *fallbackObservation }); ok {
++		return stated.fallbackState()
++	}
++	return nil
++}
++
++var _ C.Conn = (*fallbackCanaryConn)(nil)
 +
 +func (f *Fallback) wrapObservedConn(c C.Conn, proxy C.Proxy, host string, canary *canaryToken) C.Conn {
 +	c.AppendToChains(f)
@@ -2018,7 +2825,7 @@ index 98aaf20..2342f2e 100644
  }
  
  func (f *Fallback) Now() string {
-@@ -28,38 +2013,287 @@ func (f *Fallback) Now() string {
+@@ -28,38 +2820,298 @@ func (f *Fallback) Now() string {
  	return proxy.Name()
  }
  
@@ -2072,7 +2879,7 @@ index 98aaf20..2342f2e 100644
 -	} else {
 -		f.onDialFailed(proxy.Type(), err, f.healthCheck)
 +	host := metadataHostKey(metadata)
-+	if canary := f.tryClaimCanary(host); canary != nil {
++	if canary := f.tryClaimCanary(metadata, host); canary != nil {
 +		return f.dialWithCanary(ctx, metadata, host, canary)
  	}
 +	candidates := f.getCandidates(true, host)
@@ -2151,7 +2958,7 @@ index 98aaf20..2342f2e 100644
 +			return f.wrapObservedConn(c, canary.proxy, host, canary), nil
 +		}
 +		if ctx.Err() == nil && !isIgnoredFallbackError(err) {
-+			f.finishCanaryFailure(canary)
++			f.finishCanaryFailure(canary, host, "连接节点失败", summarizeErrorCN(err), false)
 +		} else {
 +			f.releaseCanaryAbort(canary)
 +		}
@@ -2224,16 +3031,27 @@ index 98aaf20..2342f2e 100644
 +			canaryDone = true
 +			stagger.Stop()
 +			if res.err == nil && res.conn != nil {
++				if ctx.Err() != nil {
++					_ = res.conn.Close()
++					f.releaseCanaryAbort(canary)
++					return nil, ctx.Err()
++				}
 +				*metadata = *res.metadata
-+				return f.wrapObservedConn(res.conn, canary.proxy, host, canary), nil
++				observed := f.wrapObservedConn(res.conn, canary.proxy, host, canary)
++				if obsConn, ok := observed.(*fallbackObserverConn); ok {
++					return newFallbackCanaryConn(f, metadata.Clone(), host, canary, obsConn, backups), nil
++				}
++				return observed, nil
 +			}
 +			canaryErr = res.err
 +			if ctx.Err() != nil {
 +				f.releaseCanaryAbort(canary)
 +				return nil, ctx.Err()
 +			}
-+			if !isIgnoredFallbackError(res.err) || res.budgetExpired {
-+				f.finishCanaryFailure(canary)
++			if res.budgetExpired {
++				f.finishCanaryFailure(canary, host, "连接节点超时", summarizeErrorCN(res.err), false)
++			} else if !isIgnoredFallbackError(res.err) {
++				f.finishCanaryFailure(canary, host, "连接节点失败", summarizeErrorCN(res.err), false)
 +			} else {
 +				f.releaseCanaryAbort(canary)
 +			}
@@ -2253,7 +3071,7 @@ index 98aaf20..2342f2e 100644
 +			if res.err == nil && res.conn != nil {
 +				*metadata = *res.metadata
 +				if !canaryDone {
-+					f.finishCanaryFailure(canary)
++					f.finishCanaryFailure(canary, host, "建立连接过慢", "已改由备用节点接管", false)
 +				}
 +				// dialSequential already wrapped the connection with its chosen backup proxy.
 +				return res.conn, nil
@@ -2326,7 +3144,7 @@ index 98aaf20..2342f2e 100644
  }
  
  // SupportUDP implements C.ProxyAdapter
-@@ -67,14 +2301,17 @@ func (f *Fallback) SupportUDP() bool {
+@@ -67,14 +3119,17 @@ func (f *Fallback) SupportUDP() bool {
  	if f.disableUDP {
  		return false
  	}
@@ -2348,7 +3166,7 @@ index 98aaf20..2342f2e 100644
  }
  
  // MarshalJSON implements C.ProxyAdapter
-@@ -83,13 +2320,16 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+@@ -83,13 +3138,16 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
  	for _, proxy := range f.GetProxies(false) {
  		all = append(all, proxy.Name())
  	}
@@ -2366,7 +3184,7 @@ index 98aaf20..2342f2e 100644
  		"hidden":         f.Hidden(),
  		"icon":           f.Icon(),
  		"emptyFallback":  f.EmptyFallback().Name(),
-@@ -98,29 +2338,189 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+@@ -98,29 +3156,189 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
  
  // Unwrap implements C.ProxyAdapter
  func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
@@ -2568,7 +3386,7 @@ index 98aaf20..2342f2e 100644
  }
  
  func (f *Fallback) Set(name string) error {
-@@ -136,7 +2536,14 @@ func (f *Fallback) Set(name string) error {
+@@ -136,7 +3354,14 @@ func (f *Fallback) Set(name string) error {
  		return errors.New("proxy not exist")
  	}
  
@@ -2583,7 +3401,7 @@ index 98aaf20..2342f2e 100644
  	if !p.AliveForTestUrl(f.testUrl) {
  		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
  		defer cancel()
-@@ -148,7 +2555,23 @@ func (f *Fallback) Set(name string) error {
+@@ -148,7 +3373,23 @@ func (f *Fallback) Set(name string) error {
  }
  
  func (f *Fallback) ForceSet(name string) {
@@ -2607,7 +3425,7 @@ index 98aaf20..2342f2e 100644
  }
  
  func (f *Fallback) Providers() []P.ProxyProvider {
-@@ -160,7 +2583,7 @@ func (f *Fallback) Proxies() []C.Proxy {
+@@ -160,7 +3401,7 @@ func (f *Fallback) Proxies() []C.Proxy {
  }
  
  func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {
@@ -2616,7 +3434,7 @@ index 98aaf20..2342f2e 100644
  		GroupBase: NewGroupBase(GroupBaseOption{
  			Name:           option.Name,
  			Type:           C.Fallback,
-@@ -177,5 +2600,8 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
+@@ -177,5 +3418,8 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
  		disableUDP:     option.DisableUDP,
  		testUrl:        option.URL,
  		expectedStatus: option.ExpectedStatus,
@@ -2628,7 +3446,7 @@ index 98aaf20..2342f2e 100644
  }
 diff --git a/adapter/outboundgroup/fallback_health.go b/adapter/outboundgroup/fallback_health.go
 new file mode 100644
-index 0000000..034525d
+index 0000000..e1504dc
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_health.go
 @@ -0,0 +1,177 @@
@@ -2764,7 +3582,7 @@ index 0000000..034525d
 +			if !st.lastDataSuccess.IsZero() && now.Sub(st.lastDataSuccess) < f.effectiveLivenessGuard() {
 +				continue
 +			}
-+			if f.demoteProxyLocked(p, st, now, "provider/manual health check failed while peer ok", 0) {
++			if f.demoteProxyLocked(p, st, now, "测速失败，但备用节点正常", 0) {
 +				demoted = append(demoted, st)
 +				demotedProxies = append(demotedProxies, p)
 +			}
@@ -2781,7 +3599,7 @@ index 0000000..034525d
 +			if st.verifying {
 +				st.confirmedAliveAt = now
 +				st.lastDataSuccess = now
-+				if f.recordRecoveryConfirmationLocked(p, st, now, "health check recovery") {
++				if f.recordRecoveryConfirmationLocked(p, st, now, "测速正常", "测速通过") {
 +					promoted = append(promoted, promotedInfo{proxy: p})
 +				} else if st.recoveryConfirmations == 1 && st.confirmTimer == nil {
 +					f.scheduleConfirmCompletionLocked(st, p, now.Add(f.effectiveCanaryConfirmFallbackDelay()))
@@ -2811,17 +3629,20 @@ index 0000000..034525d
 +}
 diff --git a/adapter/outboundgroup/fallback_test.go b/adapter/outboundgroup/fallback_test.go
 new file mode 100644
-index 0000000..14ce277
+index 0000000..d41e6ef
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_test.go
-@@ -0,0 +1,872 @@
+@@ -0,0 +1,1217 @@
 +package outboundgroup
 +
 +import (
++	"bytes"
 +	"context"
 +	"errors"
++	"io"
 +	"net"
 +	"net/netip"
++	"strings"
 +	"sync"
 +	"sync/atomic"
 +	"testing"
@@ -2829,9 +3650,11 @@ index 0000000..14ce277
 +
 +	"github.com/metacubex/mihomo/adapter/outbound"
 +	"github.com/metacubex/mihomo/adapter/provider"
++	"github.com/metacubex/mihomo/common/buf"
 +	"github.com/metacubex/mihomo/common/utils"
 +	C "github.com/metacubex/mihomo/constant"
 +	P "github.com/metacubex/mihomo/constant/provider"
++	"github.com/metacubex/mihomo/log"
 +	"github.com/metacubex/mihomo/tunnel/statistic"
 +
 +	"github.com/stretchr/testify/require"
@@ -3519,13 +4342,27 @@ index 0000000..14ce277
 +	require.EqualValues(t, 1, backup.dialCount.Load())
 +	require.True(t, fb.isDemoted(primary, time.Now()), "slow canary must re-enter cooldown")
 +
-+	// Next verification cycle: primary connects fast, then stalls on first response -> canary fails & re-enters cooldown.
++	// Next verification cycle: primary connects fast, then stalls on first response:
++	// 1st domain stall holds off cooldown extension (site-specific CF block guard), 2nd distinct domain stall re-enters cooldown.
 +	time.Sleep(115 * time.Millisecond)
 +	slowDial.Store(false)
-+	c2, err := fb.DialContext(context.Background(), metaFor("stall.example.com", false))
++	c2, err := fb.DialContext(context.Background(), metaFor("stall1.example.com", false))
 +	require.NoError(t, err)
 +	defer func() { _ = c2.Close() }()
 +	_, err = c2.Write([]byte("hello"))
++	require.NoError(t, err)
++
++	require.Eventually(t, func() bool {
++		fb.stateMux.Lock()
++		defer fb.stateMux.Unlock()
++		return fb.proxyStates["primary"].canarySoftFailHost == "stall1.example.com"
++	}, time.Second, 15*time.Millisecond)
++	require.False(t, fb.isDemoted(primary, time.Now()), "first single-domain post-dial stall must not extend cooldown")
++
++	c3, err := fb.DialContext(context.Background(), metaFor("stall2.example.com", false))
++	require.NoError(t, err)
++	defer func() { _ = c3.Close() }()
++	_, err = c3.Write([]byte("hello2"))
 +	require.NoError(t, err)
 +
 +	require.Eventually(t, func() bool {
@@ -3686,6 +4523,332 @@ index 0000000..14ce277
 +		return fb.Now() == "primary" && backupConn.isClosed()
 +	}, time.Second, 15*time.Millisecond)
 +	require.EqualValues(t, 1, primary.probeCount.Load())
++}
++
++func TestFallbackCanaryTargetFiltering(t *testing.T) {
++	primary := newMockProxy("primary", C.Vless)
++	backup := newMockProxy("backup", C.Vless)
++	primary.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		sc := newMockStreamConn()
++		sc.pushRead([]byte("ok"), nil)
++		return outbound.NewConn(sc, primary), nil
++	}
++	fb := makeTestFallback(t, primary, backup)
++	fb.canaryIdleFallbackDelay = 5 * time.Second
++	fb.demoteProxyIfOwner(primary, nil, "setup")
++	time.Sleep(85 * time.Millisecond) // enter verifying
++
++	// 1. Bare IP (Host == "") -> not eligible for recovery verification.
++	c1, err := fb.DialContext(context.Background(), &C.Metadata{
++		NetWork: C.TCP,
++		DstPort: 443,
++		SrcIP:   netip.MustParseAddr("127.0.0.1"),
++		DstIP:   netip.MustParseAddr("1.1.1.1"),
++	})
++	require.NoError(t, err)
++	_ = c1.Close()
++
++	// 2. Numeric Host ("8.8.8.8") -> not eligible.
++	c2, err := fb.DialContext(context.Background(), metaFor("8.8.8.8", false))
++	require.NoError(t, err)
++	_ = c2.Close()
++
++	// 3. Non-web port (e.g. 22 / 8443) -> not eligible.
++	nonWeb := metaFor("ssh.example.com", false)
++	nonWeb.DstPort = 22
++	c3, err := fb.DialContext(context.Background(), nonWeb)
++	require.NoError(t, err)
++	_ = c3.Close()
++
++	// 4. Affected host in affectedTargets -> skipped.
++	fb.reportFailure(primary, "affected.example.com", false, false, true, false)
++	c4, err := fb.DialContext(context.Background(), metaFor("affected.example.com", false))
++	require.NoError(t, err)
++	_ = c4.Close()
++
++	require.Zero(t, primary.dialCount.Load(), "ineligible targets must route to backup without consuming primary canary slot")
++	require.EqualValues(t, 4, backup.dialCount.Load())
++
++	// 5. Standard HTTP port 80 and HTTPS port 443 domains -> eligible and confirm recovery.
++	port80 := metaFor("http-only.example.com", false)
++	port80.DstPort = 80
++	c5, err := fb.DialContext(context.Background(), port80)
++	require.NoError(t, err)
++	buf := make([]byte, 8)
++	_, err = c5.Read(buf)
++	require.NoError(t, err)
++	_ = c5.Close()
++	require.EqualValues(t, 1, primary.dialCount.Load())
++
++	time.Sleep(45 * time.Millisecond)
++	c6, err := fb.DialContext(context.Background(), metaFor("https.example.com", false))
++	require.NoError(t, err)
++	_, err = c6.Read(buf)
++	require.NoError(t, err)
++	_ = c6.Close()
++	require.Equal(t, "primary", fb.Now())
++}
++
++func TestFallbackCanarySingleHostSoftFailRecoversOnSecondDomain(t *testing.T) {
++	primary := newMockProxy("primary", C.Vless)
++	backup := newMockProxy("backup", C.Vless)
++
++	primary.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		sc := newMockStreamConn()
++		if meta.Host == "cf-blocked-site.example.com" {
++			sc.pushRead(nil, io.EOF)
++		} else {
++			sc.pushRead([]byte("primary-ok"), nil)
++		}
++		return outbound.NewConn(sc, primary), nil
++	}
++	backup.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		sc := newMockStreamConn()
++		sc.pushRead([]byte("backup-ok"), nil)
++		return outbound.NewConn(sc, backup), nil
++	}
++
++	fb := makeTestFallback(t, primary, backup)
++	fb.canaryIdleFallbackDelay = 5 * time.Second
++	fb.demoteProxyIfOwner(primary, nil, "setup")
++	time.Sleep(85 * time.Millisecond) // backoffLevel=1, now verifying
++
++	// 1st domain gets pre-reply EOF (e.g. target blocks CF exit IP):
++	// Client transparently receives backup reply, while primary does NOT escalate cooldown.
++	c1, err := fb.DialContext(context.Background(), metaFor("cf-blocked-site.example.com", false))
++	require.NoError(t, err)
++	_, err = c1.Write([]byte("GET / HTTP/1.1\r\nHost: cf-blocked-site.example.com\r\n\r\n"))
++	require.NoError(t, err)
++	reply := make([]byte, 32)
++	n, err := c1.Read(reply)
++	require.NoError(t, err)
++	require.Equal(t, "backup-ok", string(reply[:n]))
++	_ = c1.Close()
++
++	require.False(t, fb.isDemoted(primary, time.Now()), "single-host pre-reply EOF must not escalate cooldown")
++	fb.stateMux.Lock()
++	require.Equal(t, 1, fb.proxyStates["primary"].backoffLevel)
++	require.Equal(t, "cf-blocked-site.example.com", fb.proxyStates["primary"].canarySoftFailHost)
++	fb.stateMux.Unlock()
++
++	// Retrying same blocked site goes directly to backup without burning primary.
++	beforePrimaryDials := primary.dialCount.Load()
++	cSame, err := fb.DialContext(context.Background(), metaFor("cf-blocked-site.example.com", false))
++	require.NoError(t, err)
++	_ = cSame.Close()
++	require.Equal(t, beforePrimaryDials, primary.dialCount.Load())
++
++	// Next distinct domain succeeds on primary, clearing softFailHost and eventually promoting primary.
++	c2, err := fb.DialContext(context.Background(), metaFor("good1.example.com", false))
++	require.NoError(t, err)
++	n, err = c2.Read(reply)
++	require.NoError(t, err)
++	require.Equal(t, "primary-ok", string(reply[:n]))
++	_ = c2.Close()
++
++	fb.stateMux.Lock()
++	require.Empty(t, fb.proxyStates["primary"].canarySoftFailHost)
++	fb.stateMux.Unlock()
++
++	time.Sleep(45 * time.Millisecond)
++	c3, err := fb.DialContext(context.Background(), metaFor("good2.example.com", false))
++	require.NoError(t, err)
++	n, err = c3.Read(reply)
++	require.NoError(t, err)
++	require.Equal(t, "primary-ok", string(reply[:n]))
++	_ = c3.Close()
++	require.Equal(t, "primary", fb.Now())
++}
++
++func TestFallbackCanaryTransparentFirstFlightReplayOnTimeoutAndEOF(t *testing.T) {
++	primary := newMockProxy("primary", C.Vless)
++	backup := newMockProxy("backup", C.Vless)
++
++	var mode atomic.Int32 // 0: stall timeout, 1: pre-reply EOF
++	primary.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		sc := newMockStreamConn()
++		if mode.Load() == 1 {
++			sc.pushRead(nil, io.EOF)
++		}
++		return outbound.NewConn(sc, primary), nil
++	}
++
++	var backupMu sync.Mutex
++	var backupWritten [][]byte
++	var backupStreams []*mockStreamConn
++	backup.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		var idx int
++		sc := newMockStreamConn()
++		sc.onWrite = func(b []byte) {
++			backupMu.Lock()
++			idx = len(backupWritten)
++			backupWritten = append(backupWritten, append([]byte(nil), b...))
++			backupMu.Unlock()
++			sc.pushRead([]byte("BACKUP_OK"), nil)
++			_ = idx
++		}
++		backupMu.Lock()
++		backupStreams = append(backupStreams, sc)
++		backupMu.Unlock()
++		return outbound.NewConn(sc, backup), nil
++	}
++
++	fb := makeTestFallback(t, primary, backup)
++	fb.stallTimeout = 400 * time.Millisecond
++	fb.canaryFirstByteTimeout = 45 * time.Millisecond
++	fb.canaryIdleFallbackDelay = 5 * time.Second
++	fb.demoteProxyIfOwner(primary, nil, "setup")
++	time.Sleep(85 * time.Millisecond)
++
++	// Part A: Canary first-byte timeout (45ms << 400ms stallTimeout) replays ClientHello transparently to backup
++	// AND switched tracker is tracked on backup so switchback later closes it!
++	start := time.Now()
++	c1, err := fb.DialContext(context.Background(), metaFor("timeout-replay.example.com", false))
++	require.NoError(t, err)
++	t1 := statistic.NewTCPTracker(c1, statistic.DefaultManager, metaFor("timeout-replay.example.com", false), nil, 0, 0, false)
++	defer func() { _ = t1.Close() }()
++
++	hello1 := []byte("CLIENT_HELLO_1")
++	_, err = t1.Write(hello1)
++	require.NoError(t, err)
++	reply := make([]byte, 32)
++	n, err := t1.Read(reply)
++	elapsed := time.Since(start)
++	require.NoError(t, err)
++	require.Equal(t, "BACKUP_OK", string(reply[:n]))
++	require.Less(t, elapsed, 250*time.Millisecond, "canary first-byte timeout must fire well before 400ms stallTimeout")
++
++	backupMu.Lock()
++	require.Len(t, backupWritten, 1)
++	require.Equal(t, hello1, backupWritten[0])
++	swappedBackupStream := backupStreams[0]
++	backupMu.Unlock()
++	obsAfterSwap := fallbackObserverForGroup(t1, fb)
++	require.NotNil(t, obsAfterSwap)
++	require.Equal(t, backup, obsAfterSwap.proxy)
++
++	// Part B: WriteBuffer / ReadBuffer path with pre-reply EOF (2nd distinct domain -> triggers cooldown)
++	mode.Store(1)
++	c2, err := fb.DialContext(context.Background(), metaFor("buffer-eof.example.com", false))
++	require.NoError(t, err)
++	defer func() { _ = c2.Close() }()
++
++	wb := buf.NewPacket()
++	_, err = wb.Write([]byte("BUFFERED_HELLO_2"))
++	require.NoError(t, err)
++	require.NoError(t, c2.WriteBuffer(wb))
++
++	rb := buf.NewPacket()
++	defer rb.Release()
++	require.NoError(t, c2.ReadBuffer(rb))
++	require.Equal(t, "BACKUP_OK", string(rb.Bytes()))
++	require.True(t, fb.isDemoted(primary, time.Now()), "second distinct domain failing post-dial must re-enter cooldown")
++
++	backupMu.Lock()
++	require.Len(t, backupWritten, 2)
++	require.Equal(t, []byte("BUFFERED_HELLO_2"), backupWritten[1])
++	backupMu.Unlock()
++
++	// Part C: Writing > 32 KiB disables replay buffer and returns real error without false backup replay.
++	time.Sleep(115 * time.Millisecond) // cooldown step 100ms expires -> verifying again
++	c3, err := fb.DialContext(context.Background(), metaFor("large-upload.example.com", false))
++	require.NoError(t, err)
++	defer func() { _ = c3.Close() }()
++	large := bytes.Repeat([]byte("X"), fallbackCanaryReplayLimit+128)
++	_, err = c3.Write(large)
++	require.NoError(t, err)
++	_, err = c3.Read(reply)
++	require.Error(t, err)
++	backupMu.Lock()
++	require.Len(t, backupWritten, 2, ">32KiB upload must not replay to backup")
++	backupMu.Unlock()
++
++	// Part D: Recovery closes swapped backup connection t1 cleanly!
++	fb.stateMux.Lock()
++	st := fb.proxyStateLocked(primary)
++	fb.stateMux.Unlock()
++	require.NotNil(t, st)
++	// Wait cooldown again so primary is in verifying state, then promote and verify swappedBackupStream closes.
++	time.Sleep(145 * time.Millisecond)
++	fb.stateMux.Lock()
++	promoted := fb.promoteRecoveredProxyLocked(primary, st, time.Now(), "test recovery")
++	fb.stateMux.Unlock()
++	require.True(t, promoted)
++	fb.closeBackupConnections(primary, time.Now())
++	require.Eventually(t, func() bool {
++		return swappedBackupStream.isClosed()
++	}, time.Second, 15*time.Millisecond)
++}
++
++func TestFallbackFormatDurationErrorAndLogsCN(t *testing.T) {
++	require.Equal(t, "45秒", formatDurationCN(45*time.Second))
++	require.Equal(t, "1分钟", formatDurationCN(60*time.Second))
++	require.Equal(t, "1分30秒", formatDurationCN(90*time.Second))
++	require.Equal(t, "2分钟", formatDurationCN(120*time.Second))
++	require.Equal(t, "未知目标", displayHostCN("_unknown_"))
++	require.Equal(t, "连接超时", summarizeErrorCN(context.DeadlineExceeded))
++	require.Equal(t, "对端关闭连接", summarizeErrorCN(io.EOF))
++	require.Equal(t, "连接被重置", summarizeErrorCN(errors.New("read: connection reset by peer")))
++	require.False(t, isEligibleCanaryTarget(nil, "a.com"))
++	require.False(t, isEligibleCanaryTarget(metaFor("1.1.1.1", false), "1.1.1.1"))
++	require.True(t, isEligibleCanaryTarget(metaFor("example.com", false), "example.com"))
++
++	sub := log.Subscribe()
++	var unsubOnce sync.Once
++	unsub := func() { unsubOnce.Do(func() { log.UnSubscribe(sub) }) }
++	defer unsub()
++	var logs []string
++	var logMu sync.Mutex
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for ev := range sub {
++			logMu.Lock()
++			logs = append(logs, ev.Payload)
++			logMu.Unlock()
++		}
++	}()
++
++	primary := newMockProxy("HK-CF", C.Vless)
++	backup := newMockProxy("Backup-JP", C.Vless)
++	primary.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		return nil, errors.New("connection reset by peer")
++	}
++	fb := makeTestFallback(t, primary, backup)
++	fb.canaryIdleFallbackDelay = 5 * time.Second
++	fb.demoteProxyIfOwner(primary, nil, "短时间内连续多次连接失败")
++	time.Sleep(85 * time.Millisecond)
++
++	cFail, err := fb.DialContext(context.Background(), metaFor("test.example.com", false))
++	require.NoError(t, err)
++	_ = cFail.Close()
++
++	fb.stateMux.Lock()
++	st := fb.proxyStateLocked(primary)
++	fb.promoteRecoveredProxyLocked(primary, st, time.Now().Add(fb.cooldownDuration(1)+time.Millisecond), "连续两次正常访问网站")
++	fb.stateMux.Unlock()
++
++	require.Eventually(t, func() bool {
++		logMu.Lock()
++		defer logMu.Unlock()
++		joined := strings.Join(logs, "\n")
++		return strings.Contains(joined, "主备组[fb-test]") &&
++			strings.Contains(joined, "访问 test.example.com 连接节点失败：连接被重置") &&
++			strings.Contains(joined, "已恢复正常，切回该节点")
++	}, time.Second, 10*time.Millisecond)
++
++	unsub()
++	<-done
++
++	logMu.Lock()
++	defer logMu.Unlock()
++	joined := strings.Join(logs, "\n")
++	require.Contains(t, joined, "主备组[fb-test]")
++	require.Contains(t, joined, "访问 test.example.com 连接节点失败：连接被重置")
++	require.Contains(t, joined, "已恢复正常，切回该节点")
++	for _, banned := range []string{"金丝雀", "canary", "策略A", "策略B", "strategy B", "降权", "demoted", "backoff", "URLTest", "cooldown"} {
++		require.NotContains(t, strings.ToLower(joined), strings.ToLower(banned))
++	}
 +}
 diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
 index e97f8da..910041f 100644
