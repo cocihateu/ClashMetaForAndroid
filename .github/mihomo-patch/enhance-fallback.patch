@@ -1,8 +1,8 @@
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index 98aaf20..996b603 100644
+index 98aaf20..c471948 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
-@@ -4,23 +4,2816 @@ import (
+@@ -4,92 +4,3202 @@ import (
  	"context"
  	"encoding/json"
  	"errors"
@@ -11,6 +11,7 @@ index 98aaf20..996b603 100644
 +	"math/rand"
 +	"net"
 +	"net/netip"
++	"runtime"
 +	"sort"
 +	"strconv"
 +	"strings"
@@ -166,7 +167,7 @@ index 98aaf20..996b603 100644
 +}
 +
 +type fallbackObservation struct {
-+	group                  *Fallback
++	group                  *fallbackCore
 +	proxy                  C.Proxy
 +	host                   string
 +	createdAt              time.Time
@@ -867,7 +868,7 @@ index 98aaf20..996b603 100644
 +	return key
 +}
 +
-+func fallbackObserverForGroup(tracker statistic.Tracker, group *Fallback) *fallbackObservation {
++func fallbackObserverForGroup(tracker statistic.Tracker, group *fallbackCore) *fallbackObservation {
 +	for value := any(tracker); value != nil; {
 +		if observed, ok := value.(interface{ fallbackState() *fallbackObservation }); ok {
 +			state := observed.fallbackState()
@@ -884,7 +885,7 @@ index 98aaf20..996b603 100644
 +	return nil
 +}
 +
-+func fallbackStateFor(tracker statistic.Tracker, group *Fallback, proxy C.Proxy) *fallbackObservation {
++func fallbackStateFor(tracker statistic.Tracker, group *fallbackCore, proxy C.Proxy) *fallbackObservation {
 +	if state := fallbackObserverForGroup(tracker, group); state != nil && state.proxy == proxy {
 +		return state
 +	}
@@ -1039,7 +1040,12 @@ index 98aaf20..996b603 100644
 -	testUrl        string
 -	selected       string
 -	expectedStatus string
++// Fallback is the GC-owned wrapper; timers and observers retain only fallbackCore.
 +type Fallback struct {
++	*fallbackCore
++}
++
++type fallbackCore struct {
 +	*GroupBase
 +	disableUDP     bool
 +	testUrl        string
@@ -1047,6 +1053,7 @@ index 98aaf20..996b603 100644
 +	expectedStatus string
 +
 +	stateMux                   sync.Mutex
++	closed                     bool
 +	proxyStates                map[string]*proxyFailState
 +	dialTimeout                time.Duration
 +	stallTimeout               time.Duration
@@ -1078,7 +1085,7 @@ index 98aaf20..996b603 100644
 +		adapterType == C.RejectDrop
 +}
 +
-+func (f *Fallback) dialTimeoutForProxy(proxy C.Proxy) time.Duration {
++func (f *fallbackCore) dialTimeoutForProxy(proxy C.Proxy) time.Duration {
 +	if f.dialTimeout > 0 {
 +		return f.dialTimeout
 +	}
@@ -1097,7 +1104,7 @@ index 98aaf20..996b603 100644
 +	return fallbackDefaultDialTimeout
 +}
 +
-+func (f *Fallback) stallTimeoutForProxy(proxy C.Proxy) time.Duration {
++func (f *fallbackCore) stallTimeoutForProxy(proxy C.Proxy) time.Duration {
 +	if f.stallTimeout > 0 {
 +		return f.stallTimeout
 +	}
@@ -1116,7 +1123,7 @@ index 98aaf20..996b603 100644
 +	return fallbackMinStallThreshold
 +}
 +
-+func (f *Fallback) probeTimeoutForProxy(proxy C.Proxy) time.Duration {
++func (f *fallbackCore) probeTimeoutForProxy(proxy C.Proxy) time.Duration {
 +	if f.probeTimeout > 0 {
 +		return f.probeTimeout
 +	}
@@ -1127,7 +1134,7 @@ index 98aaf20..996b603 100644
 +	return t
 +}
 +
-+func (f *Fallback) canaryFirstByteTimeoutForProxy(proxy C.Proxy) time.Duration {
++func (f *fallbackCore) canaryFirstByteTimeoutForProxy(proxy C.Proxy) time.Duration {
 +	limit := f.canaryFirstByteTimeout
 +	if limit <= 0 {
 +		limit = fallbackCanaryFirstByteTimeout
@@ -1138,28 +1145,28 @@ index 98aaf20..996b603 100644
 +	return limit
 +}
 +
-+func (f *Fallback) effectiveLivenessGuard() time.Duration {
++func (f *fallbackCore) effectiveLivenessGuard() time.Duration {
 +	if f.livenessGuard > 0 {
 +		return f.livenessGuard
 +	}
 +	return fallbackLivenessGuard
 +}
 +
-+func (f *Fallback) effectiveFailureWindow() time.Duration {
++func (f *fallbackCore) effectiveFailureWindow() time.Duration {
 +	if f.failureWindow > 0 {
 +		return f.failureWindow
 +	}
 +	return fallbackFailureWindow
 +}
 +
-+func (f *Fallback) effectiveOnDemandProbeGap() time.Duration {
++func (f *fallbackCore) effectiveOnDemandProbeGap() time.Duration {
 +	if f.onDemandProbeGap > 0 {
 +		return f.onDemandProbeGap
 +	}
 +	return fallbackOnDemandProbeGap
 +}
 +
-+func (f *Fallback) cooldownDuration(level int) time.Duration {
++func (f *fallbackCore) cooldownDuration(level int) time.Duration {
 +	steps := f.cooldownSteps
 +	if len(steps) == 0 {
 +		steps = defaultFallbackCooldownSteps
@@ -1173,7 +1180,7 @@ index 98aaf20..996b603 100644
 +	return steps[level]
 +}
 +
-+func (f *Fallback) maxBackoffLevel() int {
++func (f *fallbackCore) maxBackoffLevel() int {
 +	steps := f.cooldownSteps
 +	if len(steps) == 0 {
 +		return len(defaultFallbackCooldownSteps) - 1
@@ -1181,63 +1188,63 @@ index 98aaf20..996b603 100644
 +	return len(steps) - 1
 +}
 +
-+func (f *Fallback) effectiveRecoveryStableWindow() time.Duration {
++func (f *fallbackCore) effectiveRecoveryStableWindow() time.Duration {
 +	if f.recoveryStableWindow > 0 {
 +		return f.recoveryStableWindow
 +	}
 +	return fallbackRecoveryStableTime
 +}
 +
-+func (f *Fallback) effectiveCanaryFailoverDelay() time.Duration {
++func (f *fallbackCore) effectiveCanaryFailoverDelay() time.Duration {
 +	if f.canaryFailoverDelay > 0 {
 +		return f.canaryFailoverDelay
 +	}
 +	return fallbackCanaryFailoverDelay
 +}
 +
-+func (f *Fallback) effectiveRecoveryConfirmMinGap() time.Duration {
++func (f *fallbackCore) effectiveRecoveryConfirmMinGap() time.Duration {
 +	if f.recoveryConfirmMinGap > 0 {
 +		return f.recoveryConfirmMinGap
 +	}
 +	return fallbackRecoveryConfirmMinGap
 +}
 +
-+func (f *Fallback) effectiveRecoveryConfirmWindow() time.Duration {
++func (f *fallbackCore) effectiveRecoveryConfirmWindow() time.Duration {
 +	if f.recoveryConfirmWindow > 0 {
 +		return f.recoveryConfirmWindow
 +	}
 +	return fallbackRecoveryConfirmWindow
 +}
 +
-+func (f *Fallback) effectiveCanaryConfirmFallbackDelay() time.Duration {
++func (f *fallbackCore) effectiveCanaryConfirmFallbackDelay() time.Duration {
 +	if f.canaryConfirmFallbackDelay > 0 {
 +		return f.canaryConfirmFallbackDelay
 +	}
 +	return fallbackCanaryConfirmFallbackDelay
 +}
 +
-+func (f *Fallback) effectiveCanaryIdleFallbackDelay() time.Duration {
++func (f *fallbackCore) effectiveCanaryIdleFallbackDelay() time.Duration {
 +	if f.canaryIdleFallbackDelay > 0 {
 +		return f.canaryIdleFallbackDelay
 +	}
 +	return fallbackCanaryIdleFallbackDelay
 +}
 +
-+func (f *Fallback) effectiveActiveTrafficWindow() time.Duration {
++func (f *fallbackCore) effectiveActiveTrafficWindow() time.Duration {
 +	if f.activeTrafficWindow > 0 {
 +		return f.activeTrafficWindow
 +	}
 +	return fallbackActiveTrafficWindow
 +}
 +
-+func (f *Fallback) effectiveStrategyBConfirmGap() time.Duration {
++func (f *fallbackCore) effectiveStrategyBConfirmGap() time.Duration {
 +	if f.strategyBConfirmGap > 0 {
 +		return f.strategyBConfirmGap
 +	}
 +	return fallbackStrategyBConfirmGap
 +}
 +
-+func (f *Fallback) effectiveStrategyBJitter() time.Duration {
++func (f *fallbackCore) effectiveStrategyBJitter() time.Duration {
 +	maxJ := f.strategyBJitterMax
 +	if maxJ <= 0 {
 +		if f.strategyBJitterMax < 0 {
@@ -1248,21 +1255,21 @@ index 98aaf20..996b603 100644
 +	return time.Duration(rand.Int63n(int64(maxJ)))
 +}
 +
-+func (f *Fallback) effectiveCloseSampleDelay() time.Duration {
++func (f *fallbackCore) effectiveCloseSampleDelay() time.Duration {
 +	if f.closeSampleDelay > 0 {
 +		return f.closeSampleDelay
 +	}
 +	return fallbackCloseSampleDelay
 +}
 +
-+func (f *Fallback) effectiveTrafficNotifyGap() time.Duration {
++func (f *fallbackCore) effectiveTrafficNotifyGap() time.Duration {
 +	if f.trafficNotifyGap > 0 {
 +		return f.trafficNotifyGap
 +	}
 +	return fallbackTrafficNotifyGap
 +}
 +
-+func (f *Fallback) canarySafetyTTL(proxy C.Proxy) time.Duration {
++func (f *fallbackCore) canarySafetyTTL(proxy C.Proxy) time.Duration {
 +	wait := f.stallTimeoutForProxy(proxy)
 +	if firstByte := f.canaryFirstByteTimeoutForProxy(proxy); firstByte > wait {
 +		wait = firstByte
@@ -1270,7 +1277,7 @@ index 98aaf20..996b603 100644
 +	return wait + f.effectiveCanaryFailoverDelay() + 5*time.Second
 +}
 +
-+func (f *Fallback) proxyStateLocked(proxy C.Proxy) *proxyFailState {
++func (f *fallbackCore) proxyStateLocked(proxy C.Proxy) *proxyFailState {
 +	for _, current := range f.GetProxies(false) {
 +		if current != proxy {
 +			continue
@@ -1308,7 +1315,7 @@ index 98aaf20..996b603 100644
 +	return time.Time{}
 +}
 +
-+func (f *Fallback) rawProxyAliveLocked(proxy C.Proxy, st *proxyFailState) bool {
++func (f *fallbackCore) rawProxyAliveLocked(proxy C.Proxy, st *proxyFailState) bool {
 +	if proxy.AliveForTestUrl(f.testUrl) {
 +		return true
 +	}
@@ -1321,7 +1328,7 @@ index 98aaf20..996b603 100644
 +	return false
 +}
 +
-+func (f *Fallback) isDemotedLocked(proxy C.Proxy, now time.Time) bool {
++func (f *fallbackCore) isDemotedLocked(proxy C.Proxy, now time.Time) bool {
 +	st, ok := f.proxyStates[proxy.Name()]
 +	if !ok || st.proxy != proxy {
 +		return false
@@ -1329,14 +1336,14 @@ index 98aaf20..996b603 100644
 +	return now.Before(st.cooldownUntil)
 +}
 +
-+func (f *Fallback) isVerifyingLocked(proxy C.Proxy, st *proxyFailState, now time.Time) bool {
++func (f *fallbackCore) isVerifyingLocked(proxy C.Proxy, st *proxyFailState, now time.Time) bool {
 +	if st == nil || st.proxy != proxy {
 +		return false
 +	}
 +	return st.verifying && !now.Before(st.cooldownUntil)
 +}
 +
-+func (f *Fallback) isEffectiveHealthyLocked(proxy C.Proxy, now time.Time) bool {
++func (f *fallbackCore) isEffectiveHealthyLocked(proxy C.Proxy, now time.Time) bool {
 +	st := f.proxyStates[proxy.Name()]
 +	if st != nil && st.proxy == proxy {
 +		if now.Before(st.cooldownUntil) || st.verifying {
@@ -1346,7 +1353,7 @@ index 98aaf20..996b603 100644
 +	return f.rawProxyAliveLocked(proxy, st)
 +}
 +
-+func (f *Fallback) demoteProxyLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string, jitter time.Duration) bool {
++func (f *fallbackCore) demoteProxyLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string, jitter time.Duration) bool {
 +	if now.Before(st.cooldownUntil) {
 +		return false
 +	}
@@ -1376,7 +1383,7 @@ index 98aaf20..996b603 100644
 +	return true
 +}
 +
-+func (f *Fallback) demoteProxyIfOwner(proxy C.Proxy, owner *proxyFailState, reason string) {
++func (f *fallbackCore) demoteProxyIfOwner(proxy C.Proxy, owner *proxyFailState, reason string) {
 +	if proxy == nil || isSkippableAdapter(proxy.Type()) {
 +		return
 +	}
@@ -1401,7 +1408,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) reenterCooldownLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) {
++func (f *fallbackCore) reenterCooldownLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) {
 +	if now.Before(st.cooldownUntil) {
 +		return
 +	}
@@ -1426,7 +1433,7 @@ index 98aaf20..996b603 100644
 +	log.Warnln("主备组[%s]：尝试恢复节点 %s 失败，继续等待 %s（%s）", f.Name(), proxy.Name(), formatDurationCN(cooldown), reason)
 +}
 +
-+func (f *Fallback) promoteRecoveredProxyLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) bool {
++func (f *fallbackCore) promoteRecoveredProxyLocked(proxy C.Proxy, st *proxyFailState, now time.Time, reason string) bool {
 +	if st == nil || st.proxy != proxy {
 +		return false
 +	}
@@ -1456,7 +1463,7 @@ index 98aaf20..996b603 100644
 +	return true
 +}
 +
-+func (f *Fallback) closeStalledConnectionsForProxy(proxy C.Proxy, owner *proxyFailState) {
++func (f *fallbackCore) closeStalledConnectionsForProxy(proxy C.Proxy, owner *proxyFailState) {
 +	type trafficSample struct {
 +		observer *fallbackObservation
 +		progress time.Time
@@ -1494,7 +1501,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) closeBackupConnections(recovered C.Proxy, recoveredAt time.Time) {
++func (f *fallbackCore) closeBackupConnections(recovered C.Proxy, recoveredAt time.Time) {
 +	closeTracker := func(onlyBefore bool) int {
 +		var toClose []statistic.Tracker
 +		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
@@ -1540,7 +1547,7 @@ index 98aaf20..996b603 100644
 +	})
 +}
 +
-+func (f *Fallback) hasActiveBackupTraffic(candidate C.Proxy, now time.Time) bool {
++func (f *fallbackCore) hasActiveBackupTraffic(candidate C.Proxy, now time.Time) bool {
 +	window := f.effectiveActiveTrafficWindow()
 +	active := false
 +	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
@@ -1567,7 +1574,7 @@ index 98aaf20..996b603 100644
 +	return active
 +}
 +
-+func (f *Fallback) findProbePeer(excludeName string) C.Proxy {
++func (f *fallbackCore) findProbePeer(excludeName string) C.Proxy {
 +	proxies := f.GetProxies(false)
 +	now := time.Now()
 +
@@ -1589,7 +1596,7 @@ index 98aaf20..996b603 100644
 +	return fallbackPeer
 +}
 +
-+func (f *Fallback) probeProxy(ctx context.Context, proxy C.Proxy) error {
++func (f *fallbackCore) probeProxy(ctx context.Context, proxy C.Proxy) error {
 +	expectedStatus, _ := utils.NewUnsignedRanges[uint16](f.expectedStatus)
 +	_, err := proxy.URLTest(ctx, f.testUrl, expectedStatus)
 +	if err == nil && !proxy.AliveForTestUrl(f.testUrl) {
@@ -1598,7 +1605,7 @@ index 98aaf20..996b603 100644
 +	return err
 +}
 +
-+func (f *Fallback) probePair(ctx context.Context, self, peer C.Proxy) (errSelf, errPeer error) {
++func (f *fallbackCore) probePair(ctx context.Context, self, peer C.Proxy) (errSelf, errPeer error) {
 +	if peer == nil {
 +		return f.probeProxy(ctx, self), errors.New("peer proxy unavailable")
 +	}
@@ -1616,7 +1623,7 @@ index 98aaf20..996b603 100644
 +	return errSelf, errPeer
 +}
 +
-+func (f *Fallback) reportFailure(proxy C.Proxy, host string, strong, countConsecutive, routeAffect, triggerOnDemand bool) {
++func (f *fallbackCore) reportFailure(proxy C.Proxy, host string, strong, countConsecutive, routeAffect, triggerOnDemand bool) {
 +	if proxy == nil || isSkippableAdapter(proxy.Type()) {
 +		return
 +	}
@@ -1716,7 +1723,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) startOnDemandProbe(proxy C.Proxy, owner *proxyFailState, startedAt time.Time) {
++func (f *fallbackCore) startOnDemandProbe(proxy C.Proxy, owner *proxyFailState, startedAt time.Time) {
 +	name := proxy.Name()
 +	peer := f.findProbePeer(name)
 +	go func() {
@@ -1767,7 +1774,7 @@ index 98aaf20..996b603 100644
 +	}()
 +}
 +
-+func (f *Fallback) recordProxySuccess(proxy C.Proxy, host string) {
++func (f *fallbackCore) recordProxySuccess(proxy C.Proxy, host string) {
 +	if proxy == nil || isSkippableAdapter(proxy.Type()) {
 +		return
 +	}
@@ -1796,7 +1803,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) tryClaimCanary(metadata *C.Metadata, host string) *canaryToken {
++func (f *fallbackCore) tryClaimCanary(metadata *C.Metadata, host string) *canaryToken {
 +	if !isEligibleCanaryTarget(metadata, host) {
 +		return nil
 +	}
@@ -1845,7 +1852,7 @@ index 98aaf20..996b603 100644
 +	return nil
 +}
 +
-+func (f *Fallback) releaseCanaryAbort(token *canaryToken) {
++func (f *fallbackCore) releaseCanaryAbort(token *canaryToken) {
 +	if token == nil {
 +		return
 +	}
@@ -1860,7 +1867,7 @@ index 98aaf20..996b603 100644
 +	st.canaryDeadline = time.Time{}
 +}
 +
-+func (f *Fallback) finishCanaryFailure(token *canaryToken, host, stage, detail string, softSingleHost bool) {
++func (f *fallbackCore) finishCanaryFailure(token *canaryToken, host, stage, detail string, softSingleHost bool) {
 +	if token == nil {
 +		return
 +	}
@@ -1913,7 +1920,7 @@ index 98aaf20..996b603 100644
 +	f.reenterCooldownLocked(token.proxy, st, now, reason)
 +}
 +
-+func (f *Fallback) finishCanarySuccess(token *canaryToken, host string) {
++func (f *fallbackCore) finishCanarySuccess(token *canaryToken, host string) {
 +	if token == nil {
 +		return
 +	}
@@ -1952,7 +1959,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) recordRecoveryConfirmationLocked(proxy C.Proxy, st *proxyFailState, now time.Time, firstReason, finalReason string) bool {
++func (f *fallbackCore) recordRecoveryConfirmationLocked(proxy C.Proxy, st *proxyFailState, now time.Time, firstReason, finalReason string) bool {
 +	if st.recoveryConfirmations > 0 && !st.lastConfirmAt.IsZero() {
 +		if now.Sub(st.lastConfirmAt) > f.effectiveRecoveryConfirmWindow() {
 +			st.recoveryConfirmations = 0
@@ -1970,7 +1977,11 @@ index 98aaf20..996b603 100644
 +	return false
 +}
 +
-+func (f *Fallback) scheduleConfirmCompletionLocked(st *proxyFailState, proxy C.Proxy, due time.Time) {
++func (f *fallbackCore) scheduleConfirmCompletionLocked(st *proxyFailState, proxy C.Proxy, due time.Time) {
++	if f.closed {
++		st.stopConfirmTimerLocked()
++		return
++	}
 +	st.stopConfirmTimerLocked()
 +	gen := st.confirmTimerGen
 +	owner := st
@@ -1980,12 +1991,12 @@ index 98aaf20..996b603 100644
 +	})
 +}
 +
-+func (f *Fallback) runConfirmCompletion(proxy C.Proxy, owner *proxyFailState, gen uint64) {
++func (f *fallbackCore) runConfirmCompletion(proxy C.Proxy, owner *proxyFailState, gen uint64) {
 +	now := time.Now()
 +	name := proxy.Name()
 +	f.stateMux.Lock()
 +	st, ok := f.proxyStates[name]
-+	if !ok || st != owner || st.confirmTimerGen != gen || f.proxyStateLocked(proxy) != owner {
++	if f.closed || !ok || st != owner || st.confirmTimerGen != gen || f.proxyStateLocked(proxy) != owner {
 +		f.stateMux.Unlock()
 +		return
 +	}
@@ -2025,7 +2036,7 @@ index 98aaf20..996b603 100644
 +	doneAt := time.Now()
 +	f.stateMux.Lock()
 +	st, ok = f.proxyStates[name]
-+	if !ok || st != owner || f.proxyStateLocked(proxy) != owner || !f.isVerifyingLocked(proxy, st, doneAt) {
++	if f.closed || !ok || st != owner || f.proxyStateLocked(proxy) != owner || !f.isVerifyingLocked(proxy, st, doneAt) {
 +		f.stateMux.Unlock()
 +		return
 +	}
@@ -2042,7 +2053,11 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) scheduleStrategyBTimerLocked(st *proxyFailState, proxy C.Proxy, due time.Time) {
++func (f *fallbackCore) scheduleStrategyBTimerLocked(st *proxyFailState, proxy C.Proxy, due time.Time) {
++	if f.closed {
++		st.stopRecoveryTimerLocked()
++		return
++	}
 +	st.stopRecoveryTimerLocked()
 +	gen := st.recoveryTimerGen
 +	owner := st
@@ -2052,7 +2067,7 @@ index 98aaf20..996b603 100644
 +	})
 +}
 +
-+func (f *Fallback) onBackupTrafficActivity(servingProxy C.Proxy) {
++func (f *fallbackCore) onBackupTrafficActivity(servingProxy C.Proxy) {
 +	if servingProxy == nil {
 +		return
 +	}
@@ -2085,13 +2100,13 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) runStrategyBCheck(proxy C.Proxy, owner *proxyFailState, gen uint64) {
++func (f *fallbackCore) runStrategyBCheck(proxy C.Proxy, owner *proxyFailState, gen uint64) {
 +	now := time.Now()
 +	name := proxy.Name()
 +
 +	f.stateMux.Lock()
 +	st, ok := f.proxyStates[name]
-+	if !ok || st != owner || st.recoveryTimerGen != gen || f.proxyStateLocked(proxy) != owner {
++	if f.closed || !ok || st != owner || st.recoveryTimerGen != gen || f.proxyStateLocked(proxy) != owner {
 +		f.stateMux.Unlock()
 +		return
 +	}
@@ -2147,7 +2162,7 @@ index 98aaf20..996b603 100644
 +	doneAt := time.Now()
 +	f.stateMux.Lock()
 +	st, ok = f.proxyStates[name]
-+	if !ok || st != owner || f.proxyStateLocked(proxy) != owner || !f.isVerifyingLocked(proxy, st, doneAt) {
++	if f.closed || !ok || st != owner || f.proxyStateLocked(proxy) != owner || !f.isVerifyingLocked(proxy, st, doneAt) {
 +		f.stateMux.Unlock()
 +		return
 +	}
@@ -2167,7 +2182,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) observe(proxy C.Proxy, host string, strong bool, canary *canaryToken, closeTransport func() error) *fallbackObservation {
++func (f *fallbackCore) observe(proxy C.Proxy, host string, strong bool, canary *canaryToken, closeTransport func() error) *fallbackObservation {
 +	now := time.Now()
 +	var canaryTimeout time.Duration
 +	if canary != nil {
@@ -2189,7 +2204,7 @@ index 98aaf20..996b603 100644
 +}
 +
 +type fallbackCanaryConn struct {
-+	group     *Fallback
++	group     *fallbackCore
 +	metadata  *C.Metadata
 +	host      string
 +	canary    *canaryToken
@@ -2224,7 +2239,7 @@ index 98aaf20..996b603 100644
 +}
 +
 +func newFallbackCanaryConn(
-+	group *Fallback,
++	group *fallbackCore,
 +	metadata *C.Metadata,
 +	host string,
 +	canary *canaryToken,
@@ -2585,11 +2600,45 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
++// writeBufferChecked revalidates the active transport after a canary swap.
++func writeBufferChecked(target C.Conn, buffer *buf.Buffer) error {
++	frontHeadroom := N.CalculateFrontHeadroom(target)
++	rearHeadroom := N.CalculateRearHeadroom(target)
++	writerMTU := network.CalculateMTU(nil, target)
++	if writerMTU > 0 && buffer.Len() > writerMTU {
++		defer buffer.Release()
++		data := buffer.Bytes()
++		for len(data) > 0 {
++			chunkSize := len(data)
++			if chunkSize > writerMTU {
++				chunkSize = writerMTU
++			}
++			chunk := buf.NewSize(frontHeadroom + chunkSize + rearHeadroom)
++			chunk.Resize(frontHeadroom, 0)
++			common.Must1(chunk.Write(data[:chunkSize]))
++			if err := target.WriteBuffer(chunk); err != nil {
++				return err
++			}
++			data = data[chunkSize:]
++		}
++		return nil
++	}
++	if frontHeadroom > buffer.Start() || rearHeadroom > buffer.FreeLen() {
++		newBuffer := buf.NewSize(frontHeadroom + buffer.Len() + rearHeadroom)
++		newBuffer.Resize(frontHeadroom, 0)
++		common.Must1(newBuffer.Write(buffer.Bytes()))
++		buffer.Release()
++		buffer = newBuffer
++	}
++	return target.WriteBuffer(buffer)
++}
++
 +func (c *fallbackCanaryConn) WriteBuffer(buffer *buf.Buffer) error {
 +	for {
 +		c.mu.Lock()
 +		if c.closed {
 +			c.mu.Unlock()
++			buffer.Release()
 +			return net.ErrClosed
 +		}
 +		if c.failoverInProgress && c.failoverCh != nil {
@@ -2601,17 +2650,15 @@ index 98aaf20..996b603 100644
 +		if c.swapped {
 +			target := c.active
 +			c.mu.Unlock()
-+			return target.WriteBuffer(buffer)
++			return writeBufferChecked(target, buffer)
 +		}
 +		useWritePath := !c.responded && !c.replayOverflow
 +		c.mu.Unlock()
 +
 +		if useWritePath {
 +			raw := append([]byte(nil), buffer.Bytes()...)
++			buffer.Release()
 +			_, err := c.Write(raw)
-+			if err == nil {
-+				buffer.Release()
-+			}
 +			return err
 +		}
 +
@@ -2620,6 +2667,7 @@ index 98aaf20..996b603 100644
 +		if c.closed {
 +			c.mu.Unlock()
 +			c.writeMu.Unlock()
++			buffer.Release()
 +			return net.ErrClosed
 +		}
 +		if c.failoverInProgress {
@@ -2633,7 +2681,7 @@ index 98aaf20..996b603 100644
 +		}
 +		target := c.active
 +		c.mu.Unlock()
-+		err := target.WriteBuffer(buffer)
++		err := writeBufferChecked(target, buffer)
 +		c.writeMu.Unlock()
 +		return err
 +	}
@@ -2743,6 +2791,8 @@ index 98aaf20..996b603 100644
 +func (c *fallbackCanaryConn) WriterReplaceable() bool {
 +	return false
 +}
++func (c *fallbackCanaryConn) LazyHeadroom() bool { return true }
++
 +func (c *fallbackCanaryConn) Upstream() any { return c.activeConn() }
 +
 +func (c *fallbackCanaryConn) AppendToChains(adapter C.ProxyAdapter) {
@@ -2800,8 +2850,9 @@ index 98aaf20..996b603 100644
 +}
 +
 +var _ C.Conn = (*fallbackCanaryConn)(nil)
++var _ network.LazyHeadroom = (*fallbackCanaryConn)(nil)
 +
-+func (f *Fallback) wrapObservedConn(c C.Conn, proxy C.Proxy, host string, canary *canaryToken) C.Conn {
++func (f *fallbackCore) wrapObservedConn(c C.Conn, proxy C.Proxy, host string, canary *canaryToken) C.Conn {
 +	c.AppendToChains(f)
 +	if isSkippableAdapter(proxy.Type()) {
 +		return c
@@ -2810,9 +2861,10 @@ index 98aaf20..996b603 100644
 +		_ = c.SetWriteDeadline(time.Now())
 +		return c.Close()
 +	})}
-+}
-+
-+func (f *Fallback) wrapObservedPacketConn(c C.PacketConn, proxy C.Proxy, metadata *C.Metadata, target string) C.PacketConn {
+ }
+ 
+-func (f *Fallback) Now() string {
++func (f *fallbackCore) wrapObservedPacketConn(c C.PacketConn, proxy C.Proxy, metadata *C.Metadata, target string) C.PacketConn {
 +	c.AppendToChains(f)
 +	if isSkippableAdapter(proxy.Type()) {
 +		return c
@@ -2823,10 +2875,10 @@ index 98aaf20..996b603 100644
 +	o.numericTargets = make(map[string]bool)
 +	o.rememberAddress(metadata, destinationHost(target))
 +	return &fallbackObserverPacketConn{PacketConn: c, fallbackObservation: o}
- }
- 
- func (f *Fallback) Now() string {
-@@ -28,38 +2821,298 @@ func (f *Fallback) Now() string {
++}
++
++func (f *fallbackCore) Now() string {
+ 	proxy := f.findAliveProxy(false)
  	return proxy.Name()
  }
  
@@ -2839,7 +2891,7 @@ index 98aaf20..996b603 100644
 +	budgetExpired bool
 +}
 +
-+func (f *Fallback) reportDialFailures(host string, failures []fallbackDialResult) {
++func (f *fallbackCore) reportDialFailures(host string, failures []fallbackDialResult) {
 +	for _, failed := range failures {
 +		if isSkippableAdapter(failed.proxy.Type()) {
 +			continue
@@ -2872,13 +2924,14 @@ index 98aaf20..996b603 100644
 +}
 +
  // DialContext implements C.ProxyAdapter
- func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+-func (f *Fallback) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 -	proxy := f.findAliveProxy(true)
 -	c, err := proxy.DialContext(ctx, metadata)
 -	if err == nil {
 -		c.AppendToChains(f)
 -	} else {
 -		f.onDialFailed(proxy.Type(), err, f.healthCheck)
++func (f *fallbackCore) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
 +	host := metadataHostKey(metadata)
 +	if canary := f.tryClaimCanary(metadata, host); canary != nil {
 +		return f.dialWithCanary(ctx, metadata, host, canary)
@@ -2893,7 +2946,7 @@ index 98aaf20..996b603 100644
 -				f.onDialSuccess()
 -			} else {
 -				f.onDialFailed(proxy.Type(), err, f.healthCheck)
-+func (f *Fallback) dialSequential(ctx context.Context, metadata *C.Metadata, host string, candidates []C.Proxy) (C.Conn, error) {
++func (f *fallbackCore) dialSequential(ctx context.Context, metadata *C.Metadata, host string, candidates []C.Proxy) (C.Conn, error) {
 +	if len(candidates) == 0 {
 +		return nil, errors.New("no proxy available")
 +	}
@@ -2945,7 +2998,7 @@ index 98aaf20..996b603 100644
 +	return nil, lastErr
 +}
 +
-+func (f *Fallback) dialWithCanary(ctx context.Context, metadata *C.Metadata, host string, canary *canaryToken) (C.Conn, error) {
++func (f *fallbackCore) dialWithCanary(ctx context.Context, metadata *C.Metadata, host string, canary *canaryToken) (C.Conn, error) {
 +	allCandidates := f.getCandidates(true, host)
 +	backups := make([]C.Proxy, 0, len(allCandidates))
 +	for _, p := range allCandidates {
@@ -3093,11 +3146,12 @@ index 98aaf20..996b603 100644
  }
  
  // ListenPacketContext implements C.ProxyAdapter
- func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
+-func (f *Fallback) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 -	proxy := f.findAliveProxy(true)
 -	pc, err := proxy.ListenPacketContext(ctx, metadata)
 -	if err == nil {
 -		pc.AppendToChains(f)
++func (f *fallbackCore) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (C.PacketConn, error) {
 +	host := udpDestinationKey(metadata)
 +	candidates := f.getCandidates(true, host)
 +	eligible := candidates[:0]
@@ -3145,7 +3199,8 @@ index 98aaf20..996b603 100644
  }
  
  // SupportUDP implements C.ProxyAdapter
-@@ -67,14 +3120,17 @@ func (f *Fallback) SupportUDP() bool {
+-func (f *Fallback) SupportUDP() bool {
++func (f *fallbackCore) SupportUDP() bool {
  	if f.disableUDP {
  		return false
  	}
@@ -3161,13 +3216,16 @@ index 98aaf20..996b603 100644
  }
  
  // IsL3Protocol implements C.ProxyAdapter
- func (f *Fallback) IsL3Protocol(metadata *C.Metadata) bool {
+-func (f *Fallback) IsL3Protocol(metadata *C.Metadata) bool {
 -	return f.findAliveProxy(false).IsL3Protocol(metadata)
++func (f *fallbackCore) IsL3Protocol(metadata *C.Metadata) bool {
 +	return f.getCandidates(false, fallbackRouteKey(metadata))[0].IsL3Protocol(metadata)
  }
  
  // MarshalJSON implements C.ProxyAdapter
-@@ -83,13 +3139,16 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+-func (f *Fallback) MarshalJSON() ([]byte, error) {
++func (f *fallbackCore) MarshalJSON() ([]byte, error) {
+ 	all := []string{}
  	for _, proxy := range f.GetProxies(false) {
  		all = append(all, proxy.Name())
  	}
@@ -3185,18 +3243,20 @@ index 98aaf20..996b603 100644
  		"hidden":         f.Hidden(),
  		"icon":           f.Icon(),
  		"emptyFallback":  f.EmptyFallback().Name(),
-@@ -98,29 +3157,189 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+@@ -97,33 +3207,193 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+ }
  
  // Unwrap implements C.ProxyAdapter
- func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
+-func (f *Fallback) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 -	proxy := f.findAliveProxy(touch)
 -	return proxy
++func (f *fallbackCore) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 +	return f.getCandidates(touch, fallbackRouteKey(metadata))[0]
  }
  
 -func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
 -	proxies := f.GetProxies(touch)
-+func (f *Fallback) syncExternalFailuresLocked(proxies []C.Proxy, now time.Time) {
++func (f *fallbackCore) syncExternalFailuresLocked(proxies []C.Proxy, now time.Time) {
 +	// Ensure externally failed (non-demoted) proxies transition cleanly into VERIFYING after base cooldown.
  	for _, proxy := range proxies {
 -		if len(f.selected) == 0 {
@@ -3238,7 +3298,7 @@ index 98aaf20..996b603 100644
 +	}
 +}
 +
-+func (f *Fallback) getCandidates(touch bool, host string) []C.Proxy {
++func (f *fallbackCore) getCandidates(touch bool, host string) []C.Proxy {
 +	proxies := f.GetProxies(touch)
 +	now := time.Now()
 +
@@ -3353,7 +3413,7 @@ index 98aaf20..996b603 100644
 +	return candidates
 +}
 +
-+func (f *Fallback) affectedLocked(proxy C.Proxy, host string, now time.Time) bool {
++func (f *fallbackCore) affectedLocked(proxy C.Proxy, host string, now time.Time) bool {
 +	st := f.proxyStates[proxy.Name()]
 +	if st == nil || st.proxy != proxy {
 +		return false
@@ -3362,7 +3422,7 @@ index 98aaf20..996b603 100644
 +	return found && now.Sub(at) < fallbackHostTargetTTL
 +}
 +
-+func (f *Fallback) alternateFor(proxy C.Proxy, host string, udp bool) bool {
++func (f *fallbackCore) alternateFor(proxy C.Proxy, host string, udp bool) bool {
 +	proxies := f.GetProxies(false)
 +	now := time.Now()
 +	f.stateMux.Lock()
@@ -3381,13 +3441,17 @@ index 98aaf20..996b603 100644
 +	return false
 +}
 +
-+func (f *Fallback) findAliveProxy(touch bool) C.Proxy {
++func (f *fallbackCore) findAliveProxy(touch bool) C.Proxy {
 +	candidates := f.getCandidates(touch, "")
 +	return candidates[0]
  }
  
- func (f *Fallback) Set(name string) error {
-@@ -136,7 +3355,14 @@ func (f *Fallback) Set(name string) error {
+-func (f *Fallback) Set(name string) error {
++func (f *fallbackCore) Set(name string) error {
+ 	var p C.Proxy
+ 	for _, proxy := range f.GetProxies(false) {
+ 		if proxy.Name() == name {
+@@ -136,7 +3406,14 @@ func (f *Fallback) Set(name string) error {
  		return errors.New("proxy not exist")
  	}
  
@@ -3402,10 +3466,12 @@ index 98aaf20..996b603 100644
  	if !p.AliveForTestUrl(f.testUrl) {
  		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
  		defer cancel()
-@@ -148,7 +3374,23 @@ func (f *Fallback) Set(name string) error {
+@@ -147,20 +3424,49 @@ func (f *Fallback) Set(name string) error {
+ 	return nil
  }
  
- func (f *Fallback) ForceSet(name string) {
+-func (f *Fallback) ForceSet(name string) {
++func (f *fallbackCore) ForceSet(name string) {
 +	f.stateMux.Lock()
  	f.selected = name
 +	for _, st := range f.proxyStates {
@@ -3413,29 +3479,48 @@ index 98aaf20..996b603 100644
 +	}
 +	delete(f.proxyStates, name)
 +	f.stateMux.Unlock()
+ }
+ 
+-func (f *Fallback) Providers() []P.ProxyProvider {
++func (f *Fallback) Close() error {
++	if f == nil || f.fallbackCore == nil {
++		return nil
++	}
++	runtime.SetFinalizer(f, nil)
++	return f.fallbackCore.close()
 +}
 +
-+func (f *Fallback) Close() error {
++func (f *fallbackCore) close() error {
 +	unregisterFallbackGroup(f)
 +	f.stateMux.Lock()
++	alreadyClosed := f.closed
++	f.closed = true
 +	for _, st := range f.proxyStates {
 +		st.stopAllTimersLocked()
 +	}
 +	f.stateMux.Unlock()
++	if alreadyClosed {
++		return nil
++	}
 +	return f.GroupBase.Close()
++}
++
++func (f *fallbackCore) Providers() []P.ProxyProvider {
+ 	return f.providers
  }
  
- func (f *Fallback) Providers() []P.ProxyProvider {
-@@ -160,7 +3402,7 @@ func (f *Fallback) Proxies() []C.Proxy {
+-func (f *Fallback) Proxies() []C.Proxy {
++func (f *fallbackCore) Proxies() []C.Proxy {
+ 	return f.GetProxies(false)
  }
  
  func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyFallback C.Proxy, providers []P.ProxyProvider) (*Fallback, error) {
 -	return &Fallback{
-+	f := &Fallback{
++	f := &fallbackCore{
  		GroupBase: NewGroupBase(GroupBaseOption{
  			Name:           option.Name,
  			Type:           C.Fallback,
-@@ -177,5 +3419,8 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
+@@ -177,5 +3483,10 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
  		disableUDP:     option.DisableUDP,
  		testUrl:        option.URL,
  		expectedStatus: option.ExpectedStatus,
@@ -3443,14 +3528,16 @@ index 98aaf20..996b603 100644
 +		proxyStates:    make(map[string]*proxyFailState),
 +	}
 +	registerFallbackGroup(f)
-+	return f, nil
++	wrapper := &Fallback{fallbackCore: f}
++	runtime.SetFinalizer(wrapper, (*Fallback).Close)
++	return wrapper, nil
  }
 diff --git a/adapter/outboundgroup/fallback_health.go b/adapter/outboundgroup/fallback_health.go
 new file mode 100644
-index 0000000..e1504dc
+index 0000000..030b5b3
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_health.go
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,181 @@
 +package outboundgroup
 +
 +import (
@@ -3468,10 +3555,10 @@ index 0000000..e1504dc
 +
 +var (
 +	fallbackRegistryMux sync.Mutex
-+	fallbackRegistry    = make(map[*Fallback]struct{})
++	fallbackRegistry    = make(map[*fallbackCore]struct{})
 +)
 +
-+func registerFallbackGroup(f *Fallback) {
++func registerFallbackGroup(f *fallbackCore) {
 +	if f == nil {
 +		return
 +	}
@@ -3480,7 +3567,7 @@ index 0000000..e1504dc
 +	fallbackRegistryMux.Unlock()
 +}
 +
-+func unregisterFallbackGroup(f *Fallback) {
++func unregisterFallbackGroup(f *fallbackCore) {
 +	if f == nil {
 +		return
 +	}
@@ -3489,9 +3576,9 @@ index 0000000..e1504dc
 +	fallbackRegistryMux.Unlock()
 +}
 +
-+func activeFallbackGroups() []*Fallback {
++func activeFallbackGroups() []*fallbackCore {
 +	fallbackRegistryMux.Lock()
-+	groups := make([]*Fallback, 0, len(fallbackRegistry))
++	groups := make([]*fallbackCore, 0, len(fallbackRegistry))
 +	for f := range fallbackRegistry {
 +		groups = append(groups, f)
 +	}
@@ -3503,7 +3590,7 @@ index 0000000..e1504dc
 +	groups := activeFallbackGroups()
 +	if len(groups) == 0 {
 +		// Fall back to scanning live connections if a group was constructed manually without NewFallback.
-+		seen := make(map[*Fallback]struct{})
++		seen := make(map[*fallbackCore]struct{})
 +		statistic.DefaultManager.Range(func(tracker statistic.Tracker) bool {
 +			for value := any(tracker); value != nil; {
 +				if observed, ok := value.(interface{ fallbackState() *fallbackObservation }); ok {
@@ -3527,7 +3614,7 @@ index 0000000..e1504dc
 +	}
 +}
 +
-+func (f *Fallback) applyProviderHealthUpdate(updates provider.HealthCheckUpdates) {
++func (f *fallbackCore) applyProviderHealthUpdate(updates provider.HealthCheckUpdates) {
 +	members := f.GetProxies(false)
 +	var sampleMember C.Proxy
 +	for _, m := range members {
@@ -3568,6 +3655,10 @@ index 0000000..e1504dc
 +	var demotedProxies []C.Proxy
 +
 +	f.stateMux.Lock()
++	if f.closed {
++		f.stateMux.Unlock()
++		return
++	}
 +	for _, p := range members {
 +		if isSkippableAdapter(p.Type()) {
 +			continue
@@ -3623,17 +3714,17 @@ index 0000000..e1504dc
 +	}
 +}
 +
-+func (f *Fallback) isDemoted(proxy C.Proxy, now time.Time) bool {
++func (f *fallbackCore) isDemoted(proxy C.Proxy, now time.Time) bool {
 +	f.stateMux.Lock()
 +	defer f.stateMux.Unlock()
 +	return f.isDemotedLocked(proxy, now)
 +}
 diff --git a/adapter/outboundgroup/fallback_test.go b/adapter/outboundgroup/fallback_test.go
 new file mode 100644
-index 0000000..a17e109
+index 0000000..c8e1418
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_test.go
-@@ -0,0 +1,1266 @@
+@@ -0,0 +1,1416 @@
 +package outboundgroup
 +
 +import (
@@ -3643,6 +3734,7 @@ index 0000000..a17e109
 +	"io"
 +	"net"
 +	"net/netip"
++	"runtime"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
@@ -3652,12 +3744,14 @@ index 0000000..a17e109
 +	"github.com/metacubex/mihomo/adapter/outbound"
 +	"github.com/metacubex/mihomo/adapter/provider"
 +	"github.com/metacubex/mihomo/common/buf"
++	N "github.com/metacubex/mihomo/common/net"
 +	"github.com/metacubex/mihomo/common/utils"
 +	C "github.com/metacubex/mihomo/constant"
 +	P "github.com/metacubex/mihomo/constant/provider"
 +	"github.com/metacubex/mihomo/log"
 +	"github.com/metacubex/mihomo/tunnel/statistic"
 +	"github.com/metacubex/sing/common"
++	"github.com/metacubex/sing/common/bufio"
 +	"github.com/metacubex/sing/common/network"
 +
 +	"github.com/stretchr/testify/require"
@@ -4726,7 +4820,7 @@ index 0000000..a17e109
 +	require.Equal(t, hello1, backupWritten[0])
 +	swappedBackupStream := backupStreams[0]
 +	backupMu.Unlock()
-+	obsAfterSwap := fallbackObserverForGroup(t1, fb)
++	obsAfterSwap := fallbackObserverForGroup(t1, fb.fallbackCore)
 +	require.NotNil(t, obsAfterSwap)
 +	require.Equal(t, backup, obsAfterSwap.proxy)
 +
@@ -4899,6 +4993,153 @@ index 0000000..a17e109
 +	require.True(t, rawStream.isClosed())
 +	require.Zero(t, backup.dialCount.Load(), "client CloseWrite must abort canary cleanly without triggering backup dial")
 +	require.False(t, fb.isDemoted(primary, time.Now()), "client CloseWrite abort must not penalize primary backoff")
++}
++
++// strictHeadroomConn deliberately panics like protocol encoders when a caller
++// violates the buffer contract. The embedded Conn supplies the standard methods.
++type strictHeadroomConn struct {
++	C.Conn
++	front, rear, mtu int
++	recordMu         sync.Mutex
++	payload          []byte
++	chunks           []int
++}
++
++func (c *strictHeadroomConn) FrontHeadroom() int { return c.front }
++func (c *strictHeadroomConn) RearHeadroom() int  { return c.rear }
++func (c *strictHeadroomConn) WriterMTU() int     { return c.mtu }
++func (c *strictHeadroomConn) Upstream() any      { return c.Conn }
++func (c *strictHeadroomConn) Write(b []byte) (int, error) {
++	c.recordMu.Lock()
++	c.payload = append(c.payload, b...)
++	c.recordMu.Unlock()
++	return c.Conn.Write(b)
++}
++func (c *strictHeadroomConn) WriteBuffer(b *buf.Buffer) error {
++	defer b.Release()
++	size := b.Len()
++	if c.mtu > 0 && size > c.mtu {
++		panic("writer MTU exceeded")
++	}
++	data := append([]byte(nil), b.Bytes()...)
++	b.ExtendHeader(c.front)
++	b.Extend(c.rear)
++	c.recordMu.Lock()
++	c.payload = append(c.payload, data...)
++	c.chunks = append(c.chunks, size)
++	c.recordMu.Unlock()
++	return nil
++}
++func (c *strictHeadroomConn) recorded() []byte {
++	c.recordMu.Lock()
++	defer c.recordMu.Unlock()
++	return append([]byte(nil), c.payload...)
++}
++
++func TestFallbackCanarySwapWriteBufferHeadroomAndMTU(t *testing.T) {
++	for _, tc := range []struct {
++		name             string
++		front, rear, mtu int
++	}{
++		{"MTU", 64, 16, 1024}, {"LargeHeadroom", 1300, 1450, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			primary := newMockProxy("primary", C.Vless)
++			backup := newMockProxy("backup", C.Vless)
++			ps := newMockStreamConn()
++			ps.onWrite = func([]byte) { ps.pushRead(nil, io.EOF) }
++			primary.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) { return outbound.NewConn(ps, primary), nil }
++			bs := newMockStreamConn()
++			bs.onWrite = func([]byte) { bs.pushRead([]byte("BACKUP_OK"), nil) }
++			strict := &strictHeadroomConn{Conn: outbound.NewConn(bs, backup), front: tc.front, rear: tc.rear, mtu: tc.mtu}
++			backup.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) { return strict, nil }
++			fb := makeTestFallback(t, primary, backup)
++			fb.demoteProxyIfOwner(primary, nil, "test")
++			time.Sleep(85 * time.Millisecond)
++			conn, err := fb.DialContext(context.Background(), metaFor("headroom.example.com", false))
++			require.NoError(t, err)
++			defer conn.Close()
++			require.Equal(t, network.DefaultHeadroom, N.CalculateFrontHeadroom(conn))
++			require.Equal(t, network.DefaultHeadroom, N.CalculateRearHeadroom(conn))
++			left, right := N.Pipe()
++			defer left.Close()
++			defer right.Close()
++			done := make(chan error, 1)
++			go func() { _, err := bufio.Copy(conn, right); done <- err }()
++			hello := []byte("HELLO")
++			_, err = left.Write(hello)
++			require.NoError(t, err)
++			reply := make([]byte, 32)
++			n, err := conn.Read(reply)
++			require.NoError(t, err)
++			require.Equal(t, "BACKUP_OK", string(reply[:n]))
++			payload := bytes.Repeat([]byte("x"), 2500)
++			_, err = left.Write(payload)
++			require.NoError(t, err)
++			// Also exercise direct callers that reserve no headroom at all.
++			direct := bytes.Repeat([]byte("y"), 32)
++			require.Eventually(t, func() bool { return len(strict.recorded()) == len(hello)+len(payload) }, time.Second, 5*time.Millisecond)
++			wb := buf.NewSize(len(direct))
++			common.Must1(wb.Write(direct))
++			require.NoError(t, conn.WriteBuffer(wb))
++			require.Equal(t, append(append(hello, payload...), direct...), strict.recorded())
++			left.Close()
++			select {
++			case err := <-done:
++				require.NoError(t, err)
++			case <-time.After(time.Second):
++				t.Fatal("copy did not finish")
++			}
++		})
++	}
++	t.Run("RespondedPrimaryAndClosed", func(t *testing.T) {
++		proxy := newMockProxy("primary", C.Vless)
++		strict := &strictHeadroomConn{Conn: outbound.NewConn(newMockStreamConn(), proxy), front: 1300, rear: 1450}
++		conn := &fallbackCanaryConn{active: strict, responded: true}
++		wb := buf.NewSize(32)
++		common.Must1(wb.Write(bytes.Repeat([]byte("z"), 32)))
++		require.NoError(t, conn.WriteBuffer(wb))
++		require.Len(t, strict.recorded(), 32)
++		// Set closed without requiring a canary token for this focused test.
++		conn.closed = true
++		wb = buf.NewSize(1)
++		require.ErrorIs(t, conn.WriteBuffer(wb), net.ErrClosed)
++	})
++}
++
++//go:noinline
++func makeGCOnlyFallback(t *testing.T) *fallbackCore {
++	primary := newMockProxy("gc-primary", C.Vless)
++	hc := provider.NewHealthCheck([]C.Proxy{primary}, testUrl, 1000, 0, true, nil)
++	pd, err := provider.NewCompatibleProvider("fb-gc-provider", []C.Proxy{primary}, hc)
++	require.NoError(t, err)
++	fb, err := NewFallback(GroupCommonOption{Name: "fb-gc-leak-test", URL: testUrl}, FallbackOption{}, primary, []P.ProxyProvider{pd})
++	require.NoError(t, err)
++	fb.stateMux.Lock()
++	st := fb.proxyStateLocked(primary)
++	fb.scheduleConfirmCompletionLocked(st, primary, time.Now().Add(time.Minute))
++	fb.stateMux.Unlock()
++	runtime.KeepAlive(fb)
++	return fb.fallbackCore
++}
++func TestFallbackRegistryAutoUnregistersOnGC(t *testing.T) {
++	core := makeGCOnlyFallback(t)
++	require.Eventually(t, func() bool {
++		runtime.GC()
++		for _, f := range activeFallbackGroups() {
++			if f == core {
++				return false
++			}
++		}
++		return true
++	}, 2*time.Second, 20*time.Millisecond)
++	core.stateMux.Lock()
++	defer core.stateMux.Unlock()
++	require.True(t, core.closed)
++	for _, st := range core.proxyStates {
++		require.Nil(t, st.confirmTimer)
++		require.Nil(t, st.recoveryTimer)
++	}
 +}
 diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
 index e97f8da..910041f 100644
