@@ -1,5 +1,5 @@
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index 98aaf20..bf66d5c 100644
+index 98aaf20..996b603 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
 @@ -4,23 +4,2816 @@ import (
@@ -1452,7 +1452,7 @@ index 98aaf20..bf66d5c 100644
 +	if !wasInactive {
 +		return false
 +	}
-+	log.Infoln("主备组[%s]：节点 %s 已恢复正常，切回该节点（%s）", f.Name(), proxy.Name(), reason)
++	log.Warnln("主备组[%s]：节点 %s 已恢复正常，切回该节点（%s）", f.Name(), proxy.Name(), reason)
 +	return true
 +}
 +
@@ -1531,11 +1531,11 @@ index 98aaf20..bf66d5c 100644
 +
 +	closedCount := closeTracker(false)
 +	if closedCount > 0 {
-+		log.Infoln("主备组[%s]：切回 %s，已主动断开备用节点上 %d 条旧连接", f.Name(), recovered.Name(), closedCount)
++		log.Warnln("主备组[%s]：切回 %s，已主动断开备用节点上 %d 条旧连接", f.Name(), recovered.Name(), closedCount)
 +	}
 +	time.AfterFunc(150*time.Millisecond, func() {
 +		if extra := closeTracker(true); extra > 0 {
-+			log.Infoln("主备组[%s]：切回 %s，已补充断开备用节点上 %d 条建立中的旧连接", f.Name(), recovered.Name(), extra)
++			log.Warnln("主备组[%s]：切回 %s，已补充断开备用节点上 %d 条建立中的旧连接", f.Name(), recovered.Name(), extra)
 +		}
 +	})
 +}
@@ -1889,7 +1889,7 @@ index 98aaf20..bf66d5c 100644
 +			if msg == "" {
 +				msg = stage
 +			}
-+			log.Infoln("主备组[%s]：尝试用节点 %s 访问 %s 时%s，暂不延长等待，待换其他网站再试", f.Name(), token.proxy.Name(), displayHostCN(host), msg)
++			log.Warnln("主备组[%s]：尝试用节点 %s 访问 %s 时%s，暂不延长等待，待换其他网站再试", f.Name(), token.proxy.Name(), displayHostCN(host), msg)
 +			return
 +		}
 +		prevHost := st.canarySoftFailHost
@@ -1966,7 +1966,7 @@ index 98aaf20..bf66d5c 100644
 +	if st.recoveryConfirmations >= fallbackRecoveryConfirmThreshold {
 +		return f.promoteRecoveredProxyLocked(proxy, st, now, finalReason)
 +	}
-+	log.Infoln("主备组[%s]：节点 %s 首次验证通过（%s），等待再次确认后切回", f.Name(), proxy.Name(), firstReason)
++	log.Warnln("主备组[%s]：节点 %s 首次验证通过（%s），等待再次确认后切回", f.Name(), proxy.Name(), firstReason)
 +	return false
 +}
 +
@@ -3630,10 +3630,10 @@ index 0000000..e1504dc
 +}
 diff --git a/adapter/outboundgroup/fallback_test.go b/adapter/outboundgroup/fallback_test.go
 new file mode 100644
-index 0000000..5ba9969
+index 0000000..a17e109
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_test.go
-@@ -0,0 +1,1259 @@
+@@ -0,0 +1,1266 @@
 +package outboundgroup
 +
 +import (
@@ -4801,6 +4801,7 @@ index 0000000..5ba9969
 +	unsub := func() { unsubOnce.Do(func() { log.UnSubscribe(sub) }) }
 +	defer unsub()
 +	var logs []string
++	var logLevels []log.LogLevel
 +	var logMu sync.Mutex
 +	done := make(chan struct{})
 +	go func() {
@@ -4808,6 +4809,7 @@ index 0000000..5ba9969
 +		for ev := range sub {
 +			logMu.Lock()
 +			logs = append(logs, ev.Payload)
++			logLevels = append(logLevels, ev.LogLevel)
 +			logMu.Unlock()
 +		}
 +	}()
@@ -4845,6 +4847,11 @@ index 0000000..5ba9969
 +
 +	logMu.Lock()
 +	defer logMu.Unlock()
++	for i, line := range logs {
++		if strings.Contains(line, "主备组[fb-test]") {
++			require.GreaterOrEqual(t, logLevels[i], log.WARNING, "fallback log must emit at warning level or above: %s", line)
++		}
++	}
 +	joined := strings.Join(logs, "\n")
 +	require.Contains(t, joined, "主备组[fb-test]")
 +	require.Contains(t, joined, "访问 test.example.com 连接节点失败：连接被重置")
