@@ -1,8 +1,8 @@
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index 98aaf20..c471948 100644
+index 98aaf20..149883a 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
-@@ -4,92 +4,3202 @@ import (
+@@ -4,92 +4,3350 @@ import (
  	"context"
  	"encoding/json"
  	"errors"
@@ -32,6 +32,7 @@ index 98aaf20..c471948 100644
  )
  
 +const (
++	fallbackEstablishedStallTimeout    = 20 * time.Second
 +	fallbackDefaultDialTimeout         = 4 * time.Second
 +	fallbackMinDialTimeout             = 4 * time.Second
 +	fallbackMaxDialTimeout             = 6 * time.Second
@@ -48,13 +49,13 @@ index 98aaf20..c471948 100644
 +	fallbackRecoveryStableTime         = 180 * time.Second
 +	fallbackCanaryFailoverDelay        = 2500 * time.Millisecond
 +	fallbackRecoveryConfirmThreshold   = 2
-+	fallbackRecoveryConfirmMinGap      = 4 * time.Second
++	fallbackRecoveryConfirmMinGap      = 3 * time.Second
 +	fallbackRecoveryConfirmWindow      = 30 * time.Second
 +	fallbackCanaryConfirmFallbackDelay = 6 * time.Second
 +	fallbackCanaryIdleFallbackDelay    = 30 * time.Second
 +	fallbackActiveTrafficWindow        = 60 * time.Second
-+	fallbackStrategyBConfirmGap        = 5 * time.Second
-+	fallbackStrategyBJitterMax         = 30 * time.Second
++	fallbackStrategyBConfirmGap        = 8 * time.Second
++	fallbackStrategyBJitterMax         = 10 * time.Second
 +	fallbackCloseSampleDelay           = 2 * time.Second
 +	fallbackTrafficNotifyGap           = 5 * time.Second
 +	fallbackHostTargetTTL              = 60 * time.Second
@@ -62,8 +63,9 @@ index 98aaf20..c471948 100644
 +)
 +
 +var defaultFallbackCooldownSteps = []time.Duration{
-+	45 * time.Second,
 +	60 * time.Second,
++	90 * time.Second,
++	90 * time.Second,
 +	90 * time.Second,
 +	120 * time.Second,
 +}
@@ -207,8 +209,14 @@ index 98aaf20..c471948 100644
 +}
 +
 +func (o *fallbackObservation) writeTimeoutLocked() time.Duration {
-+	if !o.responded && o.canary != nil && !o.canaryDone && o.canaryFirstByteTimeout > 0 {
-+		return o.canaryFirstByteTimeout
++	if !o.responded {
++		if o.canary != nil && !o.canaryDone && o.canaryFirstByteTimeout > 0 {
++			return o.canaryFirstByteTimeout
++		}
++		return o.stallTimeout
++	}
++	if t := o.group.effectiveEstablishedStallTimeout(); t > o.stallTimeout {
++		return t
 +	}
 +	return o.stallTimeout
 +}
@@ -321,6 +329,14 @@ index 98aaf20..c471948 100644
 +					delete(o.pending, key)
 +					continue
 +				}
++				if o.strongTimeout && o.routeOnlyLocked(x, now) {
++					// Progressing uploads are not failures, even beyond the original deadline.
++					x.due = now.Add(timeout)
++					if nextDue.IsZero() || x.due.Before(nextDue) {
++						nextDue = x.due
++					}
++					continue
++				}
 +				x.stalled, x.awaiting = true, false
 +				if !o.responded {
 +					if canaryFail := o.takeCanaryLocked(); canaryFail != nil {
@@ -337,14 +353,13 @@ index 98aaf20..c471948 100644
 +						return
 +					}
 +				}
-+				routeOnly := o.routeOnlyLocked(x, now)
 +				if o.strongTimeout {
 +					reports = append(reports, pendingReport{
 +						host:          x.host,
-+						strong:        !routeOnly,
-+						consecutive:   !routeOnly,
-+						routeAffect:   true,
-+						triggerDemand: !routeOnly,
++						strong:        true,
++						consecutive:   true,
++						routeAffect:   !o.responded,
++						triggerDemand: true,
 +					})
 +				} else {
 +					// UDP/QUIC silence counts as a deduped host failure toward multi-host demotion,
@@ -378,7 +393,7 @@ index 98aaf20..c471948 100644
 +// An upload still making progress can steer the next dial while keeping its stream.
 +func (o *fallbackObservation) routeOnlyLocked(x *fallbackExchange, now time.Time) bool {
 +	return o.strongTimeout && (len(o.writes) > 0 ||
-+		(x.repeatedWrite && now.Sub(x.lastWrite) < o.stallTimeout))
++		(x.repeatedWrite && now.Sub(x.lastWrite) < o.writeTimeoutLocked()))
 +}
 +
 +func (o *fallbackObservation) scheduleRetirementLocked(key string, x *fallbackExchange) {
@@ -1046,6 +1061,8 @@ index 98aaf20..c471948 100644
 +}
 +
 +type fallbackCore struct {
++	establishedStallTimeout time.Duration
++	skipProbeGate           bool
 +	*GroupBase
 +	disableUDP     bool
 +	testUrl        string
@@ -1378,7 +1395,11 @@ index 98aaf20..c471948 100644
 +	if f.selected == proxy.Name() {
 +		f.selected = ""
 +	}
-+	f.scheduleStrategyBTimerLocked(st, proxy, st.cooldownUntil.Add(f.effectiveCanaryIdleFallbackDelay()+jitter))
++	due := st.cooldownUntil.Add(jitter)
++	if !f.probeFirstEnabled() {
++		due = due.Add(f.effectiveCanaryIdleFallbackDelay())
++	}
++	f.scheduleStrategyBTimerLocked(st, proxy, due)
 +	log.Warnln("主备组[%s]：节点 %s 疑似中断，改用备用并暂停 %s（原因：%s）", f.Name(), proxy.Name(), formatDurationCN(cooldown), reason)
 +	return true
 +}
@@ -1404,7 +1425,7 @@ index 98aaf20..c471948 100644
 +	f.stateMux.Unlock()
 +
 +	if demoted {
-+		go f.closeStalledConnectionsForProxy(proxy, st)
++		go f.closeDemotedConnectionsForProxy(proxy, st, now)
 +	}
 +}
 +
@@ -1429,7 +1450,11 @@ index 98aaf20..c471948 100644
 +	st.stopConfirmTimerLocked()
 +	st.stopRecoveryTimerLocked()
 +	jitter := f.effectiveStrategyBJitter()
-+	f.scheduleStrategyBTimerLocked(st, proxy, st.cooldownUntil.Add(f.effectiveCanaryIdleFallbackDelay()+jitter))
++	due := st.cooldownUntil.Add(jitter)
++	if !f.probeFirstEnabled() {
++		due = due.Add(f.effectiveCanaryIdleFallbackDelay())
++	}
++	f.scheduleStrategyBTimerLocked(st, proxy, due)
 +	log.Warnln("主备组[%s]：尝试恢复节点 %s 失败，继续等待 %s（%s）", f.Name(), proxy.Name(), formatDurationCN(cooldown), reason)
 +}
 +
@@ -1459,8 +1484,77 @@ index 98aaf20..c471948 100644
 +	if !wasInactive {
 +		return false
 +	}
++	if higher, ok := f.hasHigherPriorityHealthyLocked(f.GetProxies(false), proxy, now); ok {
++		log.Warnln("主备组[%s]：备用节点 %s 已恢复健康（当前仍由更高优先级节点 %s 承载）", f.Name(), proxy.Name(), higher.Name())
++		return false
++	}
 +	log.Warnln("主备组[%s]：节点 %s 已恢复正常，切回该节点（%s）", f.Name(), proxy.Name(), reason)
 +	return true
++}
++
++func (f *fallbackCore) closeDemotedConnectionsForProxy(proxy C.Proxy, owner *proxyFailState, demotedAt time.Time) {
++	sweep := func(onlyBefore bool) int {
++		f.stateMux.Lock()
++		current := !f.closed && f.proxyStates[proxy.Name()] == owner && f.isDemotedLocked(proxy, time.Now())
++		f.stateMux.Unlock()
++		if !current {
++			return 0
++		}
++		var toClose []statistic.Tracker
++		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
++			if obs := fallbackStateFor(c, f, proxy); obs != nil {
++				if onlyBefore && !obs.createdAt.Before(demotedAt) {
++					return true
++				}
++				obs.close()
++				toClose = append(toClose, c)
++				return true
++			}
++			info := c.Info()
++			if info == nil || !slices.Contains(info.Chain, f.Name()) || !slices.Contains(info.Chain, proxy.Name()) {
++				return true
++			}
++			if onlyBefore && !info.Start.Before(demotedAt) {
++				return true
++			}
++			toClose = append(toClose, c)
++			return true
++		})
++		for _, c := range toClose {
++			if conn, ok := c.(interface{ SetWriteDeadline(time.Time) error }); ok {
++				_ = conn.SetWriteDeadline(time.Now())
++			}
++			_ = c.Close()
++		}
++		return len(toClose)
++	}
++	if n := sweep(false); n > 0 {
++		log.Warnln("主备组[%s]：已清理异常节点 %s 上 %d 条残留连接", f.Name(), proxy.Name(), n)
++	}
++	time.AfterFunc(150*time.Millisecond, func() {
++		if n := sweep(true); n > 0 {
++			log.Warnln("主备组[%s]：已补充清理异常节点 %s 上 %d 条残留连接", f.Name(), proxy.Name(), n)
++		}
++	})
++}
++
++func (f *fallbackCore) hasHigherPriorityHealthyLocked(proxies []C.Proxy, target C.Proxy, now time.Time) (C.Proxy, bool) {
++	if f.selected != "" && f.selected != target.Name() {
++		for _, p := range proxies {
++			if p.Name() == f.selected && f.isEffectiveHealthyLocked(p, now) {
++				return p, true
++			}
++		}
++	}
++	for _, p := range proxies {
++		if p == target {
++			break
++		}
++		if !isSkippableAdapter(p.Type()) && f.isEffectiveHealthyLocked(p, now) {
++			return p, true
++		}
++	}
++	return nil, false
 +}
 +
 +func (f *fallbackCore) closeStalledConnectionsForProxy(proxy C.Proxy, owner *proxyFailState) {
@@ -1502,11 +1596,33 @@ index 98aaf20..c471948 100644
 +}
 +
 +func (f *fallbackCore) closeBackupConnections(recovered C.Proxy, recoveredAt time.Time) {
++	proxies := f.GetProxies(false)
++	recoveredIdx := -1
++	for i, p := range proxies {
++		if p == recovered {
++			recoveredIdx = i
++			break
++		}
++	}
++	if recoveredIdx < 0 {
++		return
++	}
++	lowerProxies := make(map[C.Proxy]struct{})
++	lowerNames := make(map[string]struct{})
++	for _, p := range proxies[recoveredIdx+1:] {
++		if !isSkippableAdapter(p.Type()) {
++			lowerProxies[p] = struct{}{}
++			lowerNames[p.Name()] = struct{}{}
++		}
++	}
++	if len(lowerProxies) == 0 {
++		return
++	}
 +	closeTracker := func(onlyBefore bool) int {
 +		var toClose []statistic.Tracker
 +		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
 +			if obs := fallbackObserverForGroup(c, f); obs != nil {
-+				if obs.proxy == recovered {
++				if _, ok := lowerProxies[obs.proxy]; !ok {
 +					return true
 +				}
 +				if onlyBefore && !obs.createdAt.Before(recoveredAt) {
@@ -1519,6 +1635,16 @@ index 98aaf20..c471948 100644
 +			}
 +			info := c.Info()
 +			if info == nil || !slices.Contains(info.Chain, f.Name()) || slices.Contains(info.Chain, recovered.Name()) {
++				return true
++			}
++			hasLower := false
++			for _, name := range info.Chain {
++				if _, ok := lowerNames[name]; ok {
++					hasLower = true
++					break
++				}
++			}
++			if !hasLower {
 +				return true
 +			}
 +			if onlyBefore && !info.Start.Before(recoveredAt) {
@@ -1623,6 +1749,28 @@ index 98aaf20..c471948 100644
 +	return errSelf, errPeer
 +}
 +
++func (f *fallbackCore) effectiveEstablishedStallTimeout() time.Duration {
++	if f.establishedStallTimeout > 0 {
++		return f.establishedStallTimeout
++	}
++	return fallbackEstablishedStallTimeout
++}
++func (f *fallbackCore) probeFirstEnabled() bool { return !f.skipProbeGate && f.testUrl != "" }
++
++func (f *fallbackCore) markAffectedTargetLocked(proxy C.Proxy, st *proxyFailState, host string, now time.Time) {
++	if host == "" || host == "_unknown_" {
++		return
++	}
++	wasAffected := f.affectedLocked(proxy, host, now)
++	if st.affectedTargets == nil {
++		st.affectedTargets = make(map[string]time.Time)
++	}
++	st.affectedTargets[host] = now
++	if !wasAffected && !now.Before(st.cooldownUntil) && !st.verifying {
++		log.Warnln("主备组[%s]：节点 %s 访问 %s 异常，该域名临时改用备用 %s", f.Name(), proxy.Name(), displayHostCN(host), formatDurationCN(fallbackHostTargetTTL))
++	}
++}
++
 +func (f *fallbackCore) reportFailure(proxy C.Proxy, host string, strong, countConsecutive, routeAffect, triggerOnDemand bool) {
 +	if proxy == nil || isSkippableAdapter(proxy.Type()) {
 +		return
@@ -1645,10 +1793,7 @@ index 98aaf20..c471948 100644
 +	owner = st
 +	if now.Before(st.cooldownUntil) || st.verifying {
 +		if routeAffect && host != "_unknown_" {
-+			if st.affectedTargets == nil {
-+				st.affectedTargets = make(map[string]time.Time)
-+			}
-+			st.affectedTargets[host] = now
++			f.markAffectedTargetLocked(proxy, st, host, now)
 +		}
 +		f.stateMux.Unlock()
 +		return
@@ -1656,21 +1801,11 @@ index 98aaf20..c471948 100644
 +
 +	// Liveness guard: recent real data on this proxy means the tunnel itself is alive.
 +	if !st.lastDataSuccess.IsZero() && now.Sub(st.lastDataSuccess) < f.effectiveLivenessGuard() {
-+		if (routeAffect || strong) && host != "_unknown_" {
-+			if st.affectedTargets == nil {
-+				st.affectedTargets = make(map[string]time.Time)
-+			}
-+			st.affectedTargets[host] = now
++		if routeAffect && !triggerOnDemand && host != "_unknown_" {
++			f.markAffectedTargetLocked(proxy, st, host, now)
 +		}
 +		f.stateMux.Unlock()
 +		return
-+	}
-+
-+	if routeAffect && host != "_unknown_" {
-+		if st.affectedTargets == nil {
-+			st.affectedTargets = make(map[string]time.Time)
-+		}
-+		st.affectedTargets[host] = now
 +	}
 +
 +	win := f.effectiveFailureWindow()
@@ -1708,6 +1843,9 @@ index 98aaf20..c471948 100644
 +		shouldProbe = true
 +	}
 +
++	if routeAffect && !shouldProbe && demoteReason == "" {
++		f.markAffectedTargetLocked(proxy, st, host, now)
++	}
 +	demoted := false
 +	if demoteReason != "" {
 +		demoted = f.demoteProxyLocked(proxy, st, now, demoteReason, 0)
@@ -1715,15 +1853,15 @@ index 98aaf20..c471948 100644
 +	f.stateMux.Unlock()
 +
 +	if demoted {
-+		go f.closeStalledConnectionsForProxy(proxy, owner)
++		go f.closeDemotedConnectionsForProxy(proxy, owner, now)
 +		return
 +	}
 +	if shouldProbe {
-+		f.startOnDemandProbe(proxy, owner, now)
++		f.startOnDemandProbe(proxy, owner, host, now)
 +	}
 +}
 +
-+func (f *fallbackCore) startOnDemandProbe(proxy C.Proxy, owner *proxyFailState, startedAt time.Time) {
++func (f *fallbackCore) startOnDemandProbe(proxy C.Proxy, owner *proxyFailState, host string, startedAt time.Time) {
 +	name := proxy.Name()
 +	peer := f.findProbePeer(name)
 +	go func() {
@@ -1762,9 +1900,15 @@ index 98aaf20..c471948 100644
 +			demoted := f.demoteProxyLocked(proxy, st, now, "对比测速失败："+summarizeErrorCN(errSelf)+"，但备用节点正常", 0)
 +			f.stateMux.Unlock()
 +			if demoted {
-+				go f.closeStalledConnectionsForProxy(proxy, owner)
++				go f.closeDemotedConnectionsForProxy(proxy, owner, now)
 +			}
 +			return
++		}
++		if errSelf == nil {
++			if host != "" && host != "_unknown_" {
++				delete(st.affectedTargets, host)
++			}
++			st.confirmedAliveAt = now
 +		}
 +		f.stateMux.Unlock()
 +
@@ -1832,6 +1976,9 @@ index 98aaf20..c471948 100644
 +		}
 +		st := f.proxyStateLocked(p)
 +		if st == nil || !f.isVerifyingLocked(p, st, now) {
++			continue
++		}
++		if f.probeFirstEnabled() && st.recoveryConfirmations == 0 {
 +			continue
 +		}
 +		if f.affectedLocked(p, host, now) || (st.canarySoftFailHost != "" && st.canarySoftFailHost == host) {
@@ -2089,13 +2236,14 @@ index 98aaf20..c471948 100644
 +		if st == nil || !f.isVerifyingLocked(p, st, now) {
 +			continue
 +		}
-+		if st.recoveryTimer == nil && !st.probeInFlight &&
-+			(st.lastCanaryAttemptAt.IsZero() || now.Sub(st.lastCanaryAttemptAt) >= f.effectiveCanaryIdleFallbackDelay()) {
-+			due := now.Add(f.effectiveCanaryIdleFallbackDelay())
-+			if st.recoveryConfirmations == 1 {
-+				due = now.Add(f.effectiveStrategyBConfirmGap())
++		if st.recoveryTimer == nil && !st.probeInFlight {
++			if f.probeFirstEnabled() && st.recoveryConfirmations == 0 {
++				f.scheduleStrategyBTimerLocked(st, p, now)
++			} else if st.recoveryConfirmations == 1 {
++				f.scheduleStrategyBTimerLocked(st, p, now.Add(f.effectiveStrategyBConfirmGap()))
++			} else if st.lastCanaryAttemptAt.IsZero() || now.Sub(st.lastCanaryAttemptAt) >= f.effectiveCanaryIdleFallbackDelay() {
++				f.scheduleStrategyBTimerLocked(st, p, now.Add(f.effectiveCanaryIdleFallbackDelay()))
 +			}
-+			f.scheduleStrategyBTimerLocked(st, p, due)
 +		}
 +	}
 +}
@@ -2131,7 +2279,7 @@ index 98aaf20..c471948 100644
 +			f.stateMux.Unlock()
 +			return
 +		}
-+	} else {
++	} else if !f.probeFirstEnabled() {
 +		idleGap := f.effectiveCanaryIdleFallbackDelay()
 +		if !st.lastCanaryAttemptAt.IsZero() && now.Sub(st.lastCanaryAttemptAt) < idleGap {
 +			f.scheduleStrategyBTimerLocked(st, proxy, st.lastCanaryAttemptAt.Add(idleGap))
@@ -3243,7 +3391,7 @@ index 98aaf20..c471948 100644
  		"hidden":         f.Hidden(),
  		"icon":           f.Icon(),
  		"emptyFallback":  f.EmptyFallback().Name(),
-@@ -97,33 +3207,193 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+@@ -97,33 +3355,193 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
  }
  
  // Unwrap implements C.ProxyAdapter
@@ -3451,7 +3599,7 @@ index 98aaf20..c471948 100644
  	var p C.Proxy
  	for _, proxy := range f.GetProxies(false) {
  		if proxy.Name() == name {
-@@ -136,7 +3406,14 @@ func (f *Fallback) Set(name string) error {
+@@ -136,7 +3554,14 @@ func (f *Fallback) Set(name string) error {
  		return errors.New("proxy not exist")
  	}
  
@@ -3466,7 +3614,7 @@ index 98aaf20..c471948 100644
  	if !p.AliveForTestUrl(f.testUrl) {
  		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
  		defer cancel()
-@@ -147,20 +3424,49 @@ func (f *Fallback) Set(name string) error {
+@@ -147,20 +3572,49 @@ func (f *Fallback) Set(name string) error {
  	return nil
  }
  
@@ -3520,7 +3668,7 @@ index 98aaf20..c471948 100644
  		GroupBase: NewGroupBase(GroupBaseOption{
  			Name:           option.Name,
  			Type:           C.Fallback,
-@@ -177,5 +3483,10 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
+@@ -177,5 +3631,10 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
  		disableUDP:     option.DisableUDP,
  		testUrl:        option.URL,
  		expectedStatus: option.ExpectedStatus,
@@ -3534,7 +3682,7 @@ index 98aaf20..c471948 100644
  }
 diff --git a/adapter/outboundgroup/fallback_health.go b/adapter/outboundgroup/fallback_health.go
 new file mode 100644
-index 0000000..030b5b3
+index 0000000..1b9a09b
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_health.go
 @@ -0,0 +1,181 @@
@@ -3707,7 +3855,7 @@ index 0000000..030b5b3
 +	f.stateMux.Unlock()
 +
 +	for i, p := range demotedProxies {
-+		go f.closeStalledConnectionsForProxy(p, demoted[i])
++		go f.closeDemotedConnectionsForProxy(p, demoted[i], now)
 +	}
 +	for _, item := range promoted {
 +		go f.closeBackupConnections(item.proxy, now)
@@ -3721,10 +3869,10 @@ index 0000000..030b5b3
 +}
 diff --git a/adapter/outboundgroup/fallback_test.go b/adapter/outboundgroup/fallback_test.go
 new file mode 100644
-index 0000000..c8e1418
+index 0000000..75508e5
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_test.go
-@@ -0,0 +1,1416 @@
+@@ -0,0 +1,1655 @@
 +package outboundgroup
 +
 +import (
@@ -4318,6 +4466,7 @@ index 0000000..c8e1418
 +	}
 +
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second // isolate Strategy A without Strategy B interference
 +
 +	// 1. Demote primary via 3 failures -> first cooldown = 70ms (45s scaled).
@@ -4428,6 +4577,7 @@ index 0000000..c8e1418
 +	}
 +
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +	time.Sleep(85 * time.Millisecond) // enter VERIFYING
@@ -4483,7 +4633,10 @@ index 0000000..c8e1418
 +	}
 +
 +	fb := makeTestFallback(t, primary, backup)
-+	fb.activeTrafficWindow = 120 * time.Millisecond
++	fb.cooldownSteps = []time.Duration{150 * time.Millisecond, 200 * time.Millisecond}
++	fb.activeTrafficWindow = 90 * time.Millisecond
++	fb.recoveryConfirmMinGap = 25 * time.Millisecond
++	fb.strategyBConfirmGap = 35 * time.Millisecond
 +	fb.demoteProxyIfOwner(primary, nil, "gfw block")
 +
 +	// Open a long-lived backup stream during cooldown, then leave it idle past activeTrafficWindow.
@@ -4591,6 +4744,7 @@ index 0000000..c8e1418
 +	}
 +
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +
@@ -4631,6 +4785,7 @@ index 0000000..c8e1418
 +		return outbound.NewConn(sc, primary), nil
 +	}
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +	time.Sleep(85 * time.Millisecond) // enter verifying
@@ -4706,6 +4861,7 @@ index 0000000..c8e1418
 +	}
 +
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +	time.Sleep(85 * time.Millisecond) // backoffLevel=1, now verifying
@@ -4793,6 +4949,7 @@ index 0000000..c8e1418
 +	fb := makeTestFallback(t, primary, backup)
 +	fb.stallTimeout = 400 * time.Millisecond
 +	fb.canaryFirstByteTimeout = 45 * time.Millisecond
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +	time.Sleep(85 * time.Millisecond)
@@ -4914,6 +5071,7 @@ index 0000000..c8e1418
 +		return nil, errors.New("connection reset by peer")
 +	}
 +	fb := makeTestFallback(t, primary, backup)
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "短时间内连续多次连接失败")
 +	time.Sleep(85 * time.Millisecond)
@@ -4965,6 +5123,7 @@ index 0000000..c8e1418
 +	fb := makeTestFallback(t, primary, backup)
 +	fb.stallTimeout = 500 * time.Millisecond
 +	fb.canaryFirstByteTimeout = 500 * time.Millisecond
++	fb.skipProbeGate = true
 +	fb.canaryIdleFallbackDelay = 5 * time.Second
 +	fb.demoteProxyIfOwner(primary, nil, "setup")
 +	time.Sleep(85 * time.Millisecond)
@@ -5054,6 +5213,7 @@ index 0000000..c8e1418
 +			strict := &strictHeadroomConn{Conn: outbound.NewConn(bs, backup), front: tc.front, rear: tc.rear, mtu: tc.mtu}
 +			backup.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) { return strict, nil }
 +			fb := makeTestFallback(t, primary, backup)
++			fb.skipProbeGate = true
 +			fb.demoteProxyIfOwner(primary, nil, "test")
 +			time.Sleep(85 * time.Millisecond)
 +			conn, err := fb.DialContext(context.Background(), metaFor("headroom.example.com", false))
@@ -5140,6 +5300,233 @@ index 0000000..c8e1418
 +		require.Nil(t, st.confirmTimer)
 +		require.Nil(t, st.recoveryTimer)
 +	}
++}
++
++func TestFallbackOngoingUploadAndEstablishedSlowReplyDoNotSteerToBackup(t *testing.T) {
++	t.Run("OngoingUpload", func(t *testing.T) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		fb := makeTestFallback(t, primary, backup)
++		fb.stallTimeout = 30 * time.Millisecond
++		c, err := fb.DialContext(context.Background(), metaFor("upload.example.com", false))
++		require.NoError(t, err)
++		defer c.Close()
++		for i := 0; i < 20; i++ {
++			_, err = c.Write([]byte("chunk"))
++			require.NoError(t, err)
++			time.Sleep(8 * time.Millisecond)
++		}
++		require.Zero(t, primary.probeCount.Load())
++		require.Zero(t, backup.probeCount.Load())
++		fb.stateMux.Lock()
++		require.False(t, fb.affectedLocked(primary, "upload.example.com", time.Now()))
++		fb.stateMux.Unlock()
++		again, err := fb.DialContext(context.Background(), metaFor("upload.example.com", false))
++		require.NoError(t, err)
++		defer again.Close()
++		require.Equal(t, "primary", again.Chains()[0])
++	})
++	t.Run("EstablishedSlowReply", func(t *testing.T) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		raw := newMockStreamConn()
++		raw.pushRead([]byte("TLS reply"), nil)
++		primary.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) { return outbound.NewConn(raw, primary), nil }
++		fb := makeTestFallback(t, primary, backup)
++		fb.stallTimeout = 20 * time.Millisecond
++		fb.establishedStallTimeout = 300 * time.Millisecond
++		c, err := fb.DialContext(context.Background(), metaFor("ai.example.com", false))
++		require.NoError(t, err)
++		defer c.Close()
++		_, err = c.Read(make([]byte, 32))
++		require.NoError(t, err)
++		_, err = c.Write([]byte("thinking request"))
++		require.NoError(t, err)
++		time.Sleep(80 * time.Millisecond)
++		require.Zero(t, primary.probeCount.Load())
++		fb.stateMux.Lock()
++		require.False(t, fb.affectedLocked(primary, "ai.example.com", time.Now()))
++		fb.stateMux.Unlock()
++	})
++	t.Run("HealthyComparisonDoesNotPoisonHost", func(t *testing.T) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		primary.urlTestFn = func(context.Context, string) (uint16, error) { return 20, nil }
++		backup.urlTestFn = func(context.Context, string) (uint16, error) { return 900, nil }
++		fb := makeTestFallback(t, primary, backup)
++		fb.reportFailure(primary, "slow.example.com", true, true, true, true)
++		require.Eventually(t, func() bool { return primary.probeCount.Load() == 1 && backup.probeCount.Load() == 1 }, time.Second, 5*time.Millisecond)
++		require.Eventually(t, func() bool {
++			fb.stateMux.Lock()
++			defer fb.stateMux.Unlock()
++			st := fb.proxyStates[primary.Name()]
++			return st != nil && !st.probing && !fb.affectedLocked(primary, "slow.example.com", time.Now())
++		}, time.Second, 5*time.Millisecond)
++		c, err := fb.DialContext(context.Background(), metaFor("slow.example.com", false))
++		require.NoError(t, err)
++		defer c.Close()
++		require.Equal(t, "primary", c.Chains()[0])
++	})
++	t.Run("HardBlockedSiteSteersAndLogs", func(t *testing.T) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		fb := makeTestFallback(t, primary, backup)
++		sub := log.Subscribe()
++		defer log.UnSubscribe(sub)
++		fb.recordProxySuccess(primary, "healthy.example.com")
++		fb.reportFailure(primary, "blocked.example.com", true, true, true, false)
++		c, err := fb.DialContext(context.Background(), metaFor("blocked.example.com", false))
++		require.NoError(t, err)
++		defer c.Close()
++		require.Equal(t, "backup", c.Chains()[0])
++		select {
++		case ev := <-sub:
++			require.Contains(t, ev.Payload, "该域名临时改用备用")
++		case <-time.After(time.Second):
++			t.Fatal("host steering log missing")
++		}
++	})
++}
++
++func TestFallbackGlobalDemotionClosesAllResidualPrimaryConnections(t *testing.T) {
++	primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++	var raws []*mockStreamConn
++	primary.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) {
++		raw := newMockStreamConn()
++		raws = append(raws, raw)
++		return outbound.NewConn(raw, primary), nil
++	}
++	fb := makeTestFallback(t, primary, backup)
++	for _, host := range []string{"idle.example.com", "stalled.example.com"} {
++		c, err := fb.DialContext(context.Background(), metaFor(host, false))
++		require.NoError(t, err)
++		tracker := statistic.NewTCPTracker(c, statistic.DefaultManager, metaFor(host, false), nil, 0, 0, false)
++		t.Cleanup(func() { _ = tracker.Close() })
++		if strings.HasPrefix(host, "stalled") {
++			_, err = tracker.Write([]byte("request"))
++			require.NoError(t, err)
++		}
++	}
++	fb.demoteProxyIfOwner(primary, nil, "confirmed outage")
++	require.Eventually(t, func() bool { return raws[0].isClosed() && raws[1].isClosed() }, time.Second, 5*time.Millisecond)
++	require.False(t, fb.isDemoted(backup, time.Now()))
++}
++
++func TestFallbackLowerPriorityRecoveryDoesNotCloseHigherPriorityConnections(t *testing.T) {
++	p1, p2, p3 := newMockProxy("p1", C.Vless), newMockProxy("p2", C.Vless), newMockProxy("p3", C.Vless)
++	fb := makeTestFallback(t, p1, p2, p3)
++	makeTracker := func(proxy C.Proxy) (*mockStreamConn, statistic.Tracker) {
++		raw := newMockStreamConn()
++		c := fb.wrapObservedConn(outbound.NewConn(raw, proxy), proxy, "priority.example.com", nil)
++		tracker := statistic.NewTCPTracker(c, statistic.DefaultManager, metaFor("priority.example.com", false), nil, 0, 0, false)
++		t.Cleanup(func() { _ = tracker.Close() })
++		return raw, tracker
++	}
++	raw1, _ := makeTracker(p1)
++	raw2, _ := makeTracker(p2)
++	fb.stateMux.Lock()
++	st3 := fb.proxyStateLocked(p3)
++	st3.verifying = true
++	promoted := fb.promoteRecoveredProxyLocked(p3, st3, time.Now(), "test")
++	fb.stateMux.Unlock()
++	require.False(t, promoted)
++	fb.closeBackupConnections(p3, time.Now())
++	require.False(t, raw1.isClosed())
++	require.False(t, raw2.isClosed())
++	// A genuine recovery to the first-priority node closes only lower-priority sessions.
++	fb.stateMux.Lock()
++	st1 := fb.proxyStateLocked(p1)
++	st1.verifying = true
++	promoted = fb.promoteRecoveredProxyLocked(p1, st1, time.Now(), "test")
++	fb.stateMux.Unlock()
++	require.True(t, promoted)
++	fb.closeBackupConnections(p1, time.Now())
++	require.True(t, raw2.isClosed())
++	require.False(t, raw1.isClosed())
++}
++
++func TestFallbackProbeFirstGatePreventsDeadCanaryAndCatchesCFFalsePositive(t *testing.T) {
++	primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++	backup.dialFn = func(ctx context.Context, meta *C.Metadata) (C.Conn, error) {
++		raw := newMockStreamConn()
++		raw.onWrite = func([]byte) { raw.pushRead([]byte("backup OK"), nil) }
++		return outbound.NewConn(raw, backup), nil
++	}
++	var probeOK, realOK atomic.Bool
++	primary.urlTestFn = func(context.Context, string) (uint16, error) {
++		if probeOK.Load() {
++			return 20, nil
++		}
++		return 0, errors.New("blocked")
++	}
++	primary.dialFn = func(context.Context, *C.Metadata) (C.Conn, error) {
++		raw := newMockStreamConn()
++		if realOK.Load() {
++			raw.pushRead([]byte("real OK"), nil)
++		} else {
++			raw.pushRead(nil, io.EOF)
++		}
++		return outbound.NewConn(raw, primary), nil
++	}
++	fb := makeTestFallback(t, primary, backup)
++	fb.strategyBConfirmGap = 2 * time.Second // leave time to exercise a real canary before the fallback probe.
++	fb.demoteProxyIfOwner(primary, nil, "setup")
++	// Control time without using real minutes; run background validation explicitly.
++	prepare := func() {
++		fb.stateMux.Lock()
++		st := fb.proxyStateLocked(primary)
++		st.stopAllTimersLocked()
++		st.cooldownUntil = time.Now().Add(-time.Millisecond)
++		st.verifying = true
++		st.recoveryConfirmations = 0
++		fb.stateMux.Unlock()
++	}
++	runProbe := func() {
++		fb.stateMux.Lock()
++		st := fb.proxyStateLocked(primary)
++		gen := st.recoveryTimerGen
++		fb.stateMux.Unlock()
++		fb.runStrategyBCheck(primary, st, gen)
++	}
++	prepare()
++	c, err := fb.DialContext(context.Background(), metaFor("backup.example.com", false))
++	require.NoError(t, err)
++	tracker := statistic.NewTCPTracker(c, statistic.DefaultManager, metaFor("backup.example.com", false), nil, 0, 0, false)
++	defer tracker.Close()
++	_, err = tracker.Write([]byte("ping"))
++	require.NoError(t, err)
++	_, err = tracker.Read(make([]byte, 32))
++	require.NoError(t, err)
++	require.Zero(t, primary.dialCount.Load(), "dead primary must never receive user canaries before probe success")
++	runProbe()
++	require.Equal(t, "backup", fb.Now())
++	probeOK.Store(true)
++	prepare()
++	runProbe()
++	fb.stateMux.Lock()
++	require.Equal(t, 1, fb.proxyStates[primary.Name()].recoveryConfirmations)
++	fb.stateMux.Unlock()
++	time.Sleep(45 * time.Millisecond)
++	for _, host := range []string{"cf-blocked1.example.com", "cf-blocked2.example.com"} {
++		c, err := fb.DialContext(context.Background(), metaFor(host, false))
++		require.NoError(t, err)
++		_, err = c.Write([]byte("request"))
++		require.NoError(t, err)
++		buf := make([]byte, 32)
++		n, err := c.Read(buf)
++		require.NoError(t, err)
++		require.Equal(t, "backup OK", string(buf[:n]))
++		_ = c.Close()
++	}
++	require.True(t, fb.isDemoted(primary, time.Now()), "Google-only success must not force switchback after real-site canary failures")
++	require.Equal(t, "backup", fb.Now())
++	realOK.Store(true)
++	prepare()
++	runProbe()
++	time.Sleep(45 * time.Millisecond)
++	cc, err := fb.DialContext(context.Background(), metaFor("real.example.com", false))
++	require.NoError(t, err)
++	defer cc.Close()
++	_, err = cc.Read(make([]byte, 32))
++	require.NoError(t, err)
++	require.Equal(t, "primary", fb.Now())
++	require.Eventually(t, func() bool { return fallbackObserverForGroup(tracker, fb.fallbackCore).closed }, time.Second, 5*time.Millisecond)
 +}
 diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
 index e97f8da..910041f 100644
