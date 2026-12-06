@@ -1,8 +1,8 @@
 diff --git a/adapter/outboundgroup/fallback.go b/adapter/outboundgroup/fallback.go
-index 98aaf20..8f556f1 100644
+index 98aaf20..ba50e84 100644
 --- a/adapter/outboundgroup/fallback.go
 +++ b/adapter/outboundgroup/fallback.go
-@@ -4,92 +4,3412 @@ import (
+@@ -4,92 +4,3432 @@ import (
  	"context"
  	"encoding/json"
  	"errors"
@@ -97,6 +97,7 @@ index 98aaf20..8f556f1 100644
 +
 +	// On-demand comparative probe for a single stalled stream
 +	probing           bool
++	peerProbes        int
 +	lastOnDemandProbe time.Time
 +
 +	// Recovery verification with real web traffic
@@ -1883,8 +1884,12 @@ index 98aaf20..8f556f1 100644
 +	name := proxy.Name()
 +	peer := f.findProbePeer(name)
 +	go func() {
++		var peerGuard *proxyFailState
 +		defer func() {
 +			f.stateMux.Lock()
++			if peerGuard != nil {
++				peerGuard.peerProbes--
++			}
 +			if st, ok := f.proxyStates[name]; ok && st == owner {
 +				st.probing = false
 +			}
@@ -1894,6 +1899,12 @@ index 98aaf20..8f556f1 100644
 +		f.stateMux.Lock()
 +		current := f.proxyStates[name] == owner && f.proxyStateLocked(proxy) == owner &&
 +			!time.Now().Before(owner.cooldownUntil) && !owner.verifying
++		if current && peer != nil {
++			// The peer's probe failure is judged with the pair, not by external sync.
++			if peerGuard = f.proxyStateLocked(peer); peerGuard != nil {
++				peerGuard.peerProbes++
++			}
++		}
 +		f.stateMux.Unlock()
 +		if !current {
 +			return
@@ -1911,6 +1922,15 @@ index 98aaf20..8f556f1 100644
 +			return
 +		}
 +		if !st.lastDataSuccess.IsZero() && st.lastDataSuccess.After(startedAt) {
++			// Real traffic during the probe outranks the probe's own failure.
++			if !st.verifying && !now.Before(st.cooldownUntil) {
++				st.confirmedAliveAt = now
++			}
++			if errSelf != nil && errPeer != nil && peer != nil {
++				if peerSt := f.proxyStateLocked(peer); peerSt != nil && !peerSt.verifying && !now.Before(peerSt.cooldownUntil) {
++					peerSt.confirmedAliveAt = now
++				}
++			}
 +			f.stateMux.Unlock()
 +			return
 +		}
@@ -3453,7 +3473,7 @@ index 98aaf20..8f556f1 100644
  		"hidden":         f.Hidden(),
  		"icon":           f.Icon(),
  		"emptyFallback":  f.EmptyFallback().Name(),
-@@ -97,33 +3417,215 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
+@@ -97,33 +3437,216 @@ func (f *Fallback) MarshalJSON() ([]byte, error) {
  }
  
  // Unwrap implements C.ProxyAdapter
@@ -3490,7 +3510,7 @@ index 98aaf20..8f556f1 100644
 +				successAt := latestSuccessHistoryTime(proxy)
 +				failAt := latestFailedHistoryTime(proxy, f.testUrl)
 +				if !successAt.IsZero() && successAt.After(cutoff) && (failAt.IsZero() || !successAt.Before(failAt)) {
-+					if f.promoteRecoveredProxyLocked(proxy, st, now, "手动测速正常") {
++					if f.promoteRecoveredProxyLocked(proxy, st, now, "测速正常") {
 +						promoted = append(promoted, proxy)
 +					}
 +					continue
@@ -3503,7 +3523,8 @@ index 98aaf20..8f556f1 100644
 +		if st == nil || st.proxy != proxy {
 +			st = f.proxyStateLocked(proxy)
 +		}
-+		if st != nil && !st.verifying && !now.Before(st.cooldownUntil) {
++		// An in-flight comparative probe decides from its own result, for self and peer.
++		if st != nil && !st.verifying && !st.probing && st.peerProbes == 0 && !now.Before(st.cooldownUntil) {
 +			failAt := latestFailedHistoryTime(proxy, f.testUrl)
 +			if failAt.IsZero() {
 +				if st.externalFailAt.IsZero() {
@@ -3683,7 +3704,7 @@ index 98aaf20..8f556f1 100644
  	var p C.Proxy
  	for _, proxy := range f.GetProxies(false) {
  		if proxy.Name() == name {
-@@ -136,7 +3638,14 @@ func (f *Fallback) Set(name string) error {
+@@ -136,7 +3659,14 @@ func (f *Fallback) Set(name string) error {
  		return errors.New("proxy not exist")
  	}
  
@@ -3698,7 +3719,7 @@ index 98aaf20..8f556f1 100644
  	if !p.AliveForTestUrl(f.testUrl) {
  		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(5000))
  		defer cancel()
-@@ -147,20 +3656,49 @@ func (f *Fallback) Set(name string) error {
+@@ -147,20 +3677,49 @@ func (f *Fallback) Set(name string) error {
  	return nil
  }
  
@@ -3752,7 +3773,7 @@ index 98aaf20..8f556f1 100644
  		GroupBase: NewGroupBase(GroupBaseOption{
  			Name:           option.Name,
  			Type:           C.Fallback,
-@@ -177,5 +3715,10 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
+@@ -177,5 +3736,10 @@ func NewFallback(option GroupCommonOption, fallbackOption FallbackOption, emptyF
  		disableUDP:     option.DisableUDP,
  		testUrl:        option.URL,
  		expectedStatus: option.ExpectedStatus,
@@ -3944,10 +3965,10 @@ index 0000000..14f1366
 +}
 diff --git a/adapter/outboundgroup/fallback_test.go b/adapter/outboundgroup/fallback_test.go
 new file mode 100644
-index 0000000..93d8eaf
+index 0000000..0094de2
 --- /dev/null
 +++ b/adapter/outboundgroup/fallback_test.go
-@@ -0,0 +1,1939 @@
+@@ -0,0 +1,2079 @@
 +package outboundgroup
 +
 +import (
@@ -5886,6 +5907,146 @@ index 0000000..93d8eaf
 +	require.False(t, fb.isDemoted(p3, time.Now()))
 +	require.Zero(t, primary.dialCount.Load())
 +	require.Zero(t, p2.dialCount.Load())
++}
++
++func TestFallbackInFlightComparativeProbeOwnsItsFailure(t *testing.T) {
++	run := func(t *testing.T, peerErr error) (*Fallback, *mockFallbackProxy) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		primary.urlTestFn = func(context.Context, string) (uint16, error) { return 0, errors.New("reset") }
++		release := make(chan struct{})
++		backup.urlTestFn = func(ctx context.Context, url string) (uint16, error) {
++			select {
++			case <-release:
++			case <-ctx.Done():
++				return 0, ctx.Err()
++			}
++			if peerErr != nil {
++				return 0, peerErr
++			}
++			return 40, nil
++		}
++		fb := makeTestFallback(t, primary, backup)
++		fb.probeTimeout = time.Second
++		fb.cooldownSteps = []time.Duration{5 * time.Second, 6 * time.Second}
++		fb.reportFailure(primary, "a.example.com:443", true, true, true, true)
++		require.Eventually(t, func() bool { return !primary.alive.Load() }, time.Second, time.Millisecond)
++		// Traffic while the slower peer probe runs must not pre-empt the probe's decision.
++		_ = fb.Now()
++		close(release)
++		require.Eventually(t, func() bool {
++			fb.stateMux.Lock()
++			defer fb.stateMux.Unlock()
++			st := fb.proxyStates[primary.Name()]
++			return st != nil && !st.probing
++		}, 2*time.Second, time.Millisecond)
++		return fb, primary
++	}
++	t.Run("SelfFailsPeerSucceedsDemotesNormally", func(t *testing.T) {
++		fb, primary := run(t, nil)
++		fb.stateMux.Lock()
++		backoff := fb.proxyStates[primary.Name()].backoffLevel
++		fb.stateMux.Unlock()
++		require.Equal(t, 1, backoff, "demotion must go through demoteProxyLocked")
++		require.True(t, fb.isDemoted(primary, time.Now()))
++		require.Equal(t, "backup", fb.Now())
++	})
++	t.Run("BothFailKeepsPriority", func(t *testing.T) {
++		fb, _ := run(t, errors.New("down"))
++		require.Equal(t, "primary", fb.Now())
++	})
++}
++
++func TestFallbackRealDataDuringProbeKeepsPrimary(t *testing.T) {
++	run := func(t *testing.T, peerErr error) (*Fallback, *mockFallbackProxy, *mockFallbackProxy) {
++		primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++		probeStarted := make(chan struct{}, 1)
++		release := make(chan struct{})
++		primary.urlTestFn = func(ctx context.Context, url string) (uint16, error) {
++			select {
++			case probeStarted <- struct{}{}:
++			default:
++			}
++			select {
++			case <-release:
++			case <-ctx.Done():
++				return 0, ctx.Err()
++			}
++			return 0, errors.New("timeout")
++		}
++		if peerErr != nil {
++			backup.urlTestFn = func(context.Context, string) (uint16, error) { return 0, peerErr }
++		}
++		fb := makeTestFallback(t, primary, backup)
++		fb.probeTimeout = time.Second
++		fb.cooldownSteps = []time.Duration{5 * time.Second, 6 * time.Second}
++		fb.reportFailure(primary, "a.example.com:443", true, true, true, true)
++		select {
++		case <-probeStarted:
++		case <-time.After(time.Second):
++			t.Fatal("primary probe did not start")
++		}
++		time.Sleep(25 * time.Millisecond)
++		fb.recordProxySuccess(primary, "b.example.com:443")
++		time.Sleep(25 * time.Millisecond)
++		close(release)
++		require.Eventually(t, func() bool {
++			fb.stateMux.Lock()
++			defer fb.stateMux.Unlock()
++			st := fb.proxyStates[primary.Name()]
++			return st != nil && !st.probing
++		}, 2*time.Second, time.Millisecond)
++		return fb, primary, backup
++	}
++	t.Run("SelfFailsPeerSucceeds", func(t *testing.T) {
++		fb, primary, _ := run(t, nil)
++		require.Equal(t, "primary", fb.Now(), "real data during the probe must keep primary")
++		require.False(t, fb.isDemoted(primary, time.Now()))
++	})
++	t.Run("BothFailKeepsPeer", func(t *testing.T) {
++		fb, primary, backup := run(t, errors.New("down"))
++		require.Equal(t, "primary", fb.Now(), "real data during a both-fail probe must keep primary")
++		require.False(t, fb.isDemoted(primary, time.Now()))
++		require.False(t, fb.isDemoted(backup, time.Now()), "peer must not be cooled down when both probes fail")
++		fb.stateMux.Lock()
++		peerProbes := fb.proxyStates[backup.Name()].peerProbes
++		fb.stateMux.Unlock()
++		require.Zero(t, peerProbes, "peer probe guard must be released")
++	})
++}
++
++func TestFallbackPeerFailsFirstBothFailKeepsPeer(t *testing.T) {
++	primary, backup := newMockProxy("primary", C.Vless), newMockProxy("backup", C.Vless)
++	release := make(chan struct{})
++	primary.urlTestFn = func(ctx context.Context, url string) (uint16, error) {
++		select {
++		case <-release:
++		case <-ctx.Done():
++			return 0, ctx.Err()
++		}
++		return 0, errors.New("down")
++	}
++	backup.urlTestFn = func(context.Context, string) (uint16, error) { return 0, errors.New("down") }
++	fb := makeTestFallback(t, primary, backup)
++	fb.probeTimeout = time.Second
++	fb.cooldownSteps = []time.Duration{5 * time.Second, 6 * time.Second}
++	fb.reportFailure(primary, "a.example.com:443", true, true, true, true)
++	require.Eventually(t, func() bool { return !backup.alive.Load() }, time.Second, time.Millisecond)
++	// Traffic while primary's probe is still in flight must not cool down the peer.
++	_ = fb.Now()
++	close(release)
++	require.Eventually(t, func() bool {
++		fb.stateMux.Lock()
++		defer fb.stateMux.Unlock()
++		st := fb.proxyStates[primary.Name()]
++		return st != nil && !st.probing
++	}, 2*time.Second, time.Millisecond)
++	require.Equal(t, "primary", fb.Now())
++	require.False(t, fb.isDemoted(primary, time.Now()))
++	require.False(t, fb.isDemoted(backup, time.Now()), "peer should not be cooled down on a local outage")
++	fb.stateMux.Lock()
++	peerProbes := fb.proxyStates[backup.Name()].peerProbes
++	fb.stateMux.Unlock()
++	require.Zero(t, peerProbes, "peer probe guard must be released")
 +}
 diff --git a/adapter/outboundgroup/parser.go b/adapter/outboundgroup/parser.go
 index e97f8da..910041f 100644
