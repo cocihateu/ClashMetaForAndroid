@@ -391,6 +391,16 @@ Java_com_github_kr328_clash_core_bridge_Bridge_nativeSubscribeLogcat(JNIEnv *env
     subscribeLogcat(_callback);
 }
 
+JNIEXPORT void JNICALL
+Java_com_github_kr328_clash_core_bridge_Bridge_nativeSetLogcatLevel(JNIEnv *env, jobject thiz,
+                                                                    jstring level) {
+    TRACE_METHOD();
+
+    scoped_string _level = get_string(level);
+
+    setLogcatLevel(_level);
+}
+
 
 static jmethodID m_tun_interface_mark_socket;
 static jmethodID m_tun_interface_query_socket_uid;

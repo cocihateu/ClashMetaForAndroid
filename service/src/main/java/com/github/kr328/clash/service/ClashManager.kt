@@ -76,6 +76,10 @@ class ClashManager(private val context: Context) : IClashManager,
         return Clash.updateProvider(type, name).await()
     }
 
+    override fun setLogcatLevel(level: String) {
+        Clash.setLogcatLevel(level)
+    }
+
     override fun setLogObserver(observer: ILogObserver?) {
         synchronized(this) {
             logReceiver?.apply {

@@ -5,6 +5,7 @@ import "C"
 
 import (
 	"strings"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -17,7 +18,18 @@ type message struct {
 	Time    int64  `json:"time"`
 }
 
+var (
+	logcatLevel       atomic.Int32
+	logcatSubscribers atomic.Int32
+)
+
+func currentLogcatLevel() log.LogLevel {
+	return log.LogLevel(logcatLevel.Load())
+}
+
 func init() {
+	logcatLevel.Store(int32(log.WARNING))
+
 	go func() {
 		sub := log.Subscribe()
 		defer log.UnSubscribe(sub)
@@ -41,14 +53,38 @@ func init() {
 	}()
 }
 
+//export setLogcatLevel
+func setLogcatLevel(level C.c_string) {
+	if level == nil {
+		return
+	}
+
+	parsed, ok := log.LogLevelMapping[strings.ToLower(C.GoString(level))]
+	if !ok {
+		return
+	}
+
+	prev := logcatLevel.Swap(int32(parsed))
+	if prev != int32(parsed) && parsed != log.SILENT && logcatSubscribers.Load() > 0 {
+		log.Infoln("[APP] Logcat level: %s", parsed.String())
+	}
+}
+
 //export subscribeLogcat
 func subscribeLogcat(remote unsafe.Pointer) {
+	sub := log.Subscribe()
+	logcatSubscribers.Add(1)
+
 	go func(remote unsafe.Pointer) {
-		sub := log.Subscribe()
+		defer logcatSubscribers.Add(-1)
 		defer log.UnSubscribe(sub)
 
 		for msg := range sub {
-			if msg.LogLevel < log.Level() && !strings.HasPrefix(msg.Payload, "[APP]") {
+			lvl := currentLogcatLevel()
+			if lvl == log.SILENT {
+				continue
+			}
+			if msg.LogLevel < lvl && !strings.HasPrefix(msg.Payload, "[APP] Logcat level:") {
 				continue
 			}
 
@@ -68,5 +104,7 @@ func subscribeLogcat(remote unsafe.Pointer) {
 		}
 	}(remote)
 
-	log.Infoln("[APP] Logcat level: %s", log.Level().String())
+	if lvl := currentLogcatLevel(); lvl != log.SILENT {
+		log.Infoln("[APP] Logcat level: %s", lvl.String())
+	}
 }

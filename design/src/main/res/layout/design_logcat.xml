@@ -64,7 +64,7 @@
                             android:clickable="true"
                             android:contentDescription="@string/delete"
                             android:focusable="true"
-                            android:onClick="@{() -> self.requests.offer(Request.Delete)}"
+                            android:onClick="@{() -> self.requests.offer(Request.Delete.INSTANCE)}"
                             android:padding="@dimen/toolbar_image_action_padding"
                             android:src="@drawable/ic_baseline_delete" />
 
@@ -76,24 +76,42 @@
                             android:clickable="true"
                             android:contentDescription="@string/export"
                             android:focusable="true"
-                            android:onClick="@{() -> self.requests.offer(Request.Export)}"
+                            android:onClick="@{() -> self.requests.offer(Request.Export.INSTANCE)}"
                             android:padding="@dimen/toolbar_image_action_padding"
                             android:src="@drawable/ic_baseline_publish" />
                     </LinearLayout>
 
-                    <ImageView
-                        android:layout_width="@dimen/item_tailing_component_size"
-                        android:layout_height="@dimen/item_tailing_component_size"
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
                         android:layout_gravity="end"
-                        android:layout_marginStart="@dimen/item_tailing_margin"
-                        android:background="?selectableItemBackgroundBorderless"
-                        android:clickable="true"
-                        android:contentDescription="@string/close"
-                        android:focusable="true"
-                        android:onClick="@{() -> self.requests.offer(Request.Close)}"
-                        android:padding="@dimen/toolbar_image_action_padding"
-                        android:src="@drawable/ic_baseline_stop"
-                        android:visibility="@{streaming ? View.VISIBLE : View.GONE}" />
+                        android:orientation="horizontal"
+                        android:visibility="@{streaming ? View.VISIBLE : View.GONE}">
+
+                        <ImageView
+                            android:layout_width="@dimen/item_tailing_component_size"
+                            android:layout_height="@dimen/item_tailing_component_size"
+                            android:layout_marginStart="@dimen/item_tailing_margin"
+                            android:background="?selectableItemBackgroundBorderless"
+                            android:clickable="true"
+                            android:contentDescription="@string/close"
+                            android:focusable="true"
+                            android:onClick="@{() -> self.requests.offer(Request.Close.INSTANCE)}"
+                            android:padding="@dimen/toolbar_image_action_padding"
+                            android:src="@drawable/ic_baseline_stop" />
+
+                        <ImageView
+                            android:id="@+id/menu_view"
+                            android:layout_width="@dimen/item_tailing_component_size"
+                            android:layout_height="@dimen/item_tailing_component_size"
+                            android:layout_marginStart="@dimen/item_tailing_margin"
+                            android:background="?selectableItemBackgroundBorderless"
+                            android:clickable="true"
+                            android:contentDescription="@string/log_level"
+                            android:focusable="true"
+                            android:padding="@dimen/toolbar_image_action_padding"
+                            android:src="@drawable/ic_baseline_more_vert" />
+                    </LinearLayout>
                 </FrameLayout>
 
             </RelativeLayout>

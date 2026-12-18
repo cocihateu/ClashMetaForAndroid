@@ -20,7 +20,9 @@ import com.github.kr328.clash.common.util.intent
 import com.github.kr328.clash.core.model.LogMessage
 import com.github.kr328.clash.log.LogcatCache
 import com.github.kr328.clash.log.LogcatWriter
+import com.github.kr328.clash.design.store.UiStore
 import com.github.kr328.clash.service.RemoteService
+import com.github.kr328.clash.service.remote.IClashManager
 import com.github.kr328.clash.service.remote.ILogObserver
 import com.github.kr328.clash.service.remote.IRemoteService
 import com.github.kr328.clash.service.remote.unwrap
@@ -32,6 +34,16 @@ import java.util.*
 
 class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.Default), IInterface {
     private val cache = LogcatCache()
+    private val uiStore by lazy { UiStore(this) }
+
+    @Volatile
+    private var currentLevel: LogMessage.Level = LogMessage.Level.Warning
+
+    @Volatile
+    private var remoteBinder: IBinder? = null
+
+    @Volatile
+    private var remoteClash: IClashManager? = null
 
     private val connection = object : ServiceConnection {
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -51,6 +63,8 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
         createNotificationChannel()
 
         showNotification()
+
+        currentLevel = uiStore.logcatLevel
 
         bindService(RemoteService::class.intent, connection, Context.BIND_AUTO_CREATE)
     }
@@ -83,6 +97,21 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
         return cache.snapshot(full)
     }
 
+    fun setLogLevel(level: LogMessage.Level) {
+        currentLevel = level
+
+        val binder = remoteBinder ?: return
+        val clash = remoteClash ?: return
+
+        launch(Dispatchers.IO) {
+            if (binder.isBinderAlive) {
+                runCatching {
+                    clash.setLogcatLevel(level.name.lowercase(Locale.ROOT))
+                }
+            }
+        }
+    }
+
     private fun startObserver(binder: IBinder) {
         if (!binder.isBinderAlive)
             return stopSelf()
@@ -90,6 +119,9 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
         launch(Dispatchers.IO) {
             val service = binder.unwrap(IRemoteService::class).clash()
             val channel = Channel<LogMessage>(CACHE_CAPACITY)
+
+            remoteBinder = binder
+            remoteClash = service
 
             try {
                 logsDir.mkdirs()
@@ -101,6 +133,7 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
                         }
                     }
 
+                    service.setLogcatLevel(currentLevel.name.lowercase(Locale.ROOT))
                     service.setLogObserver(observer)
 
                     while (isActive) {
@@ -114,6 +147,9 @@ class LogcatService : Service(), CoroutineScope by CoroutineScope(Dispatchers.De
             } catch (e: IOException) {
                 Log.e("Write log file: $e", e)
             } finally {
+                remoteClash = null
+                remoteBinder = null
+
                 withContext(NonCancellable) {
                     if (binder.isBinderAlive) {
                         service.setLogObserver(null)

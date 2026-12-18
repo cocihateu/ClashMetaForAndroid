@@ -8,7 +8,9 @@ import androidx.core.content.getSystemService
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.github.kr328.clash.core.model.LogMessage
 import com.github.kr328.clash.design.adapter.LogMessageAdapter
+import com.github.kr328.clash.design.component.LogcatMenu
 import com.github.kr328.clash.design.databinding.DesignLogcatBinding
+import com.github.kr328.clash.design.store.UiStore
 import com.github.kr328.clash.design.ui.ToastDuration
 import com.github.kr328.clash.design.util.*
 import kotlinx.coroutines.Dispatchers
@@ -18,9 +20,14 @@ import kotlinx.coroutines.withContext
 class LogcatDesign(
     context: Context,
     private val streaming: Boolean,
+    uiStore: UiStore,
 ) : Design<LogcatDesign.Request>(context) {
-    enum class Request {
-        Close, Delete, Export
+    sealed class Request {
+        object Close : Request()
+        object Delete : Request()
+        object Export : Request()
+
+        data class ChangeLogLevel(val level: LogMessage.Level) : Request()
     }
 
     private val binding = DesignLogcatBinding
@@ -48,6 +55,10 @@ class LogcatDesign(
         }
     }
 
+    private val menu: LogcatMenu by lazy {
+        LogcatMenu(context, binding.menuView, uiStore, requests)
+    }
+
     override val root: View
         get() = binding.root
 
@@ -58,6 +69,10 @@ class LogcatDesign(
         binding.activityBarLayout.applyFrom(context)
 
         binding.recyclerList.bindAppBarElevation(binding.activityBarLayout)
+
+        binding.menuView.setOnClickListener {
+            menu.show()
+        }
 
         binding.recyclerList.layoutManager = LinearLayoutManager(context).apply {
             if (streaming) {

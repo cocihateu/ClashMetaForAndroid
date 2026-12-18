@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import com.github.kr328.clash.common.store.Store
 import com.github.kr328.clash.common.store.asStoreProvider
+import com.github.kr328.clash.core.model.LogMessage
 import com.github.kr328.clash.core.model.ProxySort
 import com.github.kr328.clash.design.model.AppInfoSort
 import com.github.kr328.clash.design.model.DarkMode
@@ -76,6 +77,12 @@ class UiStore(context: Context) {
     var accessControlSystemApp: Boolean by store.boolean(
         key = "access_control_system_app",
         defaultValue = false,
+    )
+
+    var logcatLevel: LogMessage.Level by store.enum(
+        key = "logcat_level",
+        defaultValue = LogMessage.Level.Warning,
+        values = LogMessage.Level.values(),
     )
 
     companion object {

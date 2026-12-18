@@ -53,7 +53,7 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
             return showInvalid()
         }
 
-        val design = LogcatDesign(this, false)
+        val design = LogcatDesign(this, false, uiStore)
 
         setContentDesign(design)
 
@@ -92,7 +92,7 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
     }
 
     private suspend fun mainStreaming() {
-        val design = LogcatDesign(this, true)
+        val design = LogcatDesign(this, true, uiStore)
 
         setContentDesign(design)
 
@@ -114,6 +114,9 @@ class LogcatActivity : BaseActivity<LogcatDesign>() {
                             stopService(LogcatService::class.intent)
                             startActivity(LogsActivity::class.intent)
                             finish()
+                        }
+                        is LogcatDesign.Request.ChangeLogLevel -> {
+                            logcat.setLogLevel(it.level)
                         }
                         else -> Unit
                     }

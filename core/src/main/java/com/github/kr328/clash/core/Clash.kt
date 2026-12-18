@@ -218,6 +218,10 @@ object Clash {
         )
     }
 
+    fun setLogcatLevel(level: String) {
+        Bridge.nativeSetLogcatLevel(level)
+    }
+
     fun subscribeLogcat(): ReceiveChannel<LogMessage> {
         return Channel<LogMessage>(32).apply {
             Bridge.nativeSubscribeLogcat(object : LogcatInterface {
